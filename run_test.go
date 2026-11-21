@@ -1,6 +1,7 @@
 package gotrycatch
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strings"
@@ -226,10 +227,19 @@ func TestRun_Cleanup_ReverseOrder(t *testing.T) {
 func TestRun_HandlerPanic_StillCleansUp(t *testing.T) {
 	var cleaned bool
 	defer func() {
-		if r := recover(); r == nil {
-			t.Error("Expected handler panic to propagate")
-		} else if r != "handler panic" {
-			t.Errorf("Expected 'handler panic', got %v", r)
+		r := recover()
+		if r == nil {
+			t.Fatal("Expected handler panic to propagate")
+		}
+		hp, ok := r.(*HandlerPanic)
+		if !ok {
+			t.Fatalf("Expected *HandlerPanic, got %T (%v)", r, r)
+		}
+		if hp.Value != "handler panic" {
+			t.Errorf("Expected handler value, got %v", hp.Value)
+		}
+		if hp.Original != "original" {
+			t.Errorf("Expected original panic preserved, got %v", hp.Original)
 		}
 		if !cleaned {
 			t.Error("Expected Cleanup to run despite handler panic")
@@ -768,4 +778,500 @@ func TestRun_Concurrent(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestRun_NilFn_RunsCleanup(t *testing.T) {
+	var ran bool
+	if err := Run(nil, Cleanup(func() { ran = true })); err != nil {
+		t.Fatalf("Run(nil) err = %v", err)
+	}
+	if !ran {
+		t.Fatal("Expected Cleanup to run for a nil fn")
+	}
+}
+
+func TestRun1_NilFn(t *testing.T) {
+	var ran bool
+	v, err := Run1[int](nil, Cleanup(func() { ran = true }))
+	if v != 0 || err != nil {
+		t.Fatalf("Run1(nil) = (%d, %v)", v, err)
+	}
+	if !ran {
+		t.Fatal("Expected Cleanup to run for Run1(nil)")
+	}
+}
+
+func TestRun_CleanupNil_IsInert(t *testing.T) {
+	var ran bool
+	err := Run(func() {}, Cleanup(nil), Cleanup(func() { ran = true }))
+	if err != nil {
+		t.Fatalf("Cleanup(nil) returned %v", err)
+	}
+	if !ran {
+		t.Fatal("Expected the non-nil Cleanup to run")
+	}
+}
+
+func TestRun_CleanupPanic_RunsSiblingsAndReturns(t *testing.T) {
+	var order []string
+	err := Run(func() {},
+		Cleanup(func() { order = append(order, "a") }),
+		Cleanup(func() { order = append(order, "b"); panic("b") }),
+		Cleanup(func() { order = append(order, "c") }),
+	)
+	if err == nil {
+		t.Fatal("Expected cleanup panic as an error")
+	}
+	if len(order) != 3 || order[0] != "c" || order[1] != "b" || order[2] != "a" {
+		t.Fatalf("Expected all cleanups LIFO, got %v", order)
+	}
+	var pe *PanicError
+	if !errors.As(err, &pe) || pe.Value != "b" {
+		t.Fatalf("Expected PanicError value b, got %v", err)
+	}
+}
+
+func TestRun_UnhandledAndCleanup_Joined(t *testing.T) {
+	sentinel := errors.New("biz")
+	cleanupErr := errors.New("cl")
+	err := Run(func() { panic(sentinel) },
+		Cleanup(func() { panic(cleanupErr) }),
+	)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("Expected business error preserved, got %v", err)
+	}
+	if !errors.Is(err, cleanupErr) {
+		t.Fatalf("Expected cleanup error joined, got %v", err)
+	}
+}
+
+func TestRun_HandlerPanic_CarriesCleanup(t *testing.T) {
+	sentinel := errors.New("biz")
+	cleanupErr := errors.New("cl")
+	defer func() {
+		r := recover()
+		hp, ok := r.(*HandlerPanic)
+		if !ok {
+			t.Fatalf("Expected *HandlerPanic, got %T (%v)", r, r)
+		}
+		if hp.Value != "handler" {
+			t.Errorf("Value = %v", hp.Value)
+		}
+		if !errors.Is(hp, sentinel) {
+			t.Errorf("Original not reachable via Unwrap: %v", hp)
+		}
+		if !errors.Is(hp, cleanupErr) {
+			t.Errorf("Cleanup not reachable via Unwrap: %v", hp.Cleanup)
+		}
+	}()
+
+	_ = Run(func() { panic(sentinel) },
+		On(func(error) { panic("handler") }),
+		Cleanup(func() { panic(cleanupErr) }),
+	)
+}
+
+func TestRun_OnIs(t *testing.T) {
+	sentinel := errors.New("missing")
+	other := errors.New("down")
+
+	err := Run(func() { panic(other) }, OnIs(sentinel, func(error) {
+		t.Error("must not match a different sentinel")
+	}))
+	if !errors.Is(err, other) {
+		t.Fatalf("Expected other to pass through, got %v", err)
+	}
+
+	var branch string
+	err = Run(func() { panic(fmt.Errorf("wrap: %w", sentinel)) },
+		OnIs(sentinel, func(error) { branch = "is" }),
+		OnAs(func(error) { branch = "as" }),
+	)
+	if err != nil || branch != "is" {
+		t.Fatalf("wrapped sentinel: branch=%q err=%v", branch, err)
+	}
+
+	branch = ""
+	err = Run(func() { panic(fmt.Errorf("wrap: %w", other)) },
+		OnIs(sentinel, func(error) { branch = "is" }),
+		OnAs(func(error) { branch = "as" }),
+	)
+	if err != nil || branch != "as" {
+		t.Fatalf("other error: branch=%q err=%v", branch, err)
+	}
+
+	err = Run(func() { panic(sentinel) }, OnIs(nil, func(error) {}), OnIs(sentinel, nil))
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("nil OnIs must not consume, got %v", err)
+	}
+}
+
+func TestRun_MapAs(t *testing.T) {
+	translated := errors.New("translated")
+	var later bool
+	err := Run(func() {
+		panic(trycatcherrors.NewDatabaseError("SELECT", "users", errors.New("down")))
+	},
+		MapAs(func(e trycatcherrors.DatabaseError) error {
+			if e.Table != "users" {
+				t.Errorf("Table = %s", e.Table)
+			}
+			return fmt.Errorf("query: %w", translated)
+		}),
+		Any(func(interface{}) { later = true }),
+	)
+	if later {
+		t.Fatal("Later clauses must not run after MapAs")
+	}
+	if !errors.Is(err, translated) {
+		t.Fatalf("Expected translated error, got %v", err)
+	}
+
+	err = Run(func() { panic("nope") },
+		Map(func(e string) error { return nil }),
+	)
+	if err != nil {
+		t.Fatalf("nil translation should handle the panic, got %v", err)
+	}
+
+	err = Run(func() { panic(42) }, Map[string](nil), MapAs[error](nil))
+	var pe *PanicError
+	if !errors.As(err, &pe) || pe.Value != 42 {
+		t.Fatalf("nil Map must not consume, got %v", err)
+	}
+}
+
+func TestRun_NearMiss(t *testing.T) {
+	err := Run(func() {
+		panic(trycatcherrors.NewValidationError("email", "bad", 1001))
+	}, OnAs(func(e *trycatcherrors.ValidationError) {}))
+	var nm *NearMissError
+	if !errors.As(err, &nm) {
+		t.Fatalf("Expected *NearMissError, got %T %v", err, err)
+	}
+	if !strings.Contains(nm.Hint, "*ValidationError") || !strings.Contains(nm.Hint, "ValidationError") {
+		t.Fatalf("Hint = %q", nm.Hint)
+	}
+	var val trycatcherrors.ValidationError
+	if !errors.As(err, &val) || val.Field != "email" {
+		t.Fatalf("Unwrap should still reach ValidationError, got %v", err)
+	}
+
+	err = Run(func() {
+		panic(trycatcherrors.NewValidationError("email", "bad", 1001))
+	}, OnAs(func(e trycatcherrors.ValidationError) {}))
+	if errors.As(err, &nm) {
+		t.Fatal("Exact value match must not produce NearMissError")
+	}
+
+	err = Run(func() { panic("plain") }, On(func(int) {}))
+	if errors.As(err, &nm) {
+		t.Fatalf("Unrelated types must not produce NearMissError, got %v", err)
+	}
+}
+
+func TestRun_NearMiss_AnyLogsWhenDebug(t *testing.T) {
+	prev := IsDebug()
+	defer SetDebug(prev)
+	defer SetDebugOutput(nil)
+
+	var buf bytes.Buffer
+	SetDebugOutput(&buf)
+	SetDebug(true)
+	err := Run(func() {
+		panic(trycatcherrors.NewValidationError("email", "bad", 1001))
+	},
+		OnAs(func(e *trycatcherrors.ValidationError) { t.Error("must not match") }),
+		Any(func(interface{}) {}),
+	)
+	if err != nil {
+		t.Fatalf("Any should handle, got %v", err)
+	}
+	if !strings.Contains(buf.String(), "ValidationError") {
+		t.Fatalf("Expected near-miss debug log, got %q", buf.String())
+	}
+
+	buf.Reset()
+	SetDebug(false)
+	err = Run(func() {
+		panic(trycatcherrors.NewValidationError("email", "bad", 1001))
+	},
+		OnAs(func(e *trycatcherrors.ValidationError) {}),
+		Any(func(interface{}) {}),
+	)
+	if err != nil {
+		t.Fatalf("Any should handle with debug off, got %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("Debug off should not log, got %q", buf.String())
+	}
+}
+
+func TestHandlerPanic_ErrorAndUnwrap(t *testing.T) {
+	orig := errors.New("orig")
+	cl := errors.New("cl")
+	cases := []struct {
+		name      string
+		hp        *HandlerPanic
+		wantText  string
+		wantOrig  bool
+		wantClean bool
+		unwrapNil bool
+		sameAs    error
+	}{
+		{
+			name:      "both",
+			hp:        &HandlerPanic{Value: "v", Original: orig, Cleanup: cl},
+			wantText:  "handler panic: v (while handling orig)",
+			wantOrig:  true,
+			wantClean: true,
+		},
+		{
+			name:     "original only",
+			hp:       &HandlerPanic{Value: "v", Original: orig},
+			wantText: "handler panic: v (while handling orig)",
+			wantOrig: true,
+			sameAs:   orig,
+		},
+		{
+			name:      "cleanup only",
+			hp:        &HandlerPanic{Value: "v", Original: "plain", Cleanup: cl},
+			wantText:  "handler panic: v (while handling plain)",
+			wantClean: true,
+			sameAs:    cl,
+		},
+		{
+			name:      "neither",
+			hp:        &HandlerPanic{Value: "v", Original: "plain"},
+			wantText:  "handler panic: v (while handling plain)",
+			unwrapNil: true,
+		},
+		{
+			name:      "nil fields",
+			hp:        &HandlerPanic{Value: "v"},
+			wantText:  "handler panic: v (while handling <nil>)",
+			unwrapNil: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.hp.Error() != tc.wantText {
+				t.Fatalf("Error() = %q", tc.hp.Error())
+			}
+			got := tc.hp.Unwrap()
+			if tc.unwrapNil {
+				if got != nil {
+					t.Fatalf("Unwrap() = %v", got)
+				}
+				return
+			}
+			if tc.sameAs != nil && got != tc.sameAs {
+				t.Fatalf("Unwrap() = %v, want the same error", got)
+			}
+			if errors.Is(got, orig) != tc.wantOrig {
+				t.Fatalf("orig reachable = %v", errors.Is(got, orig))
+			}
+			if errors.Is(got, cl) != tc.wantClean {
+				t.Fatalf("cleanup reachable = %v", errors.Is(got, cl))
+			}
+		})
+	}
+}
+
+func TestRun_HandlerPanic_UnwrapBranches(t *testing.T) {
+	orig := errors.New("orig")
+	func() {
+		defer func() {
+			hp, ok := recover().(*HandlerPanic)
+			if !ok {
+				t.Fatalf("Expected *HandlerPanic, got %T", hp)
+			}
+			if hp.Unwrap() != orig {
+				t.Fatalf("Unwrap() = %v", hp.Unwrap())
+			}
+			if !strings.Contains(hp.Error(), "boom") || !strings.Contains(hp.Error(), "orig") {
+				t.Fatalf("Error() = %q", hp.Error())
+			}
+		}()
+		Run(func() { panic(orig) }, On(func(error) { panic("boom") }))
+	}()
+
+	cl := errors.New("cl")
+	func() {
+		defer func() {
+			hp, ok := recover().(*HandlerPanic)
+			if !ok {
+				t.Fatalf("Expected *HandlerPanic, got %T", hp)
+			}
+			if _, isErr := hp.Original.(error); isErr {
+				t.Fatalf("Original = %T, want a non-error", hp.Original)
+			}
+			if !errors.Is(hp, cl) || !errors.Is(hp.Unwrap(), cl) {
+				t.Fatalf("Unwrap() = %v", hp.Unwrap())
+			}
+		}()
+		Run(func() { panic("plain") },
+			On(func(string) { panic("boom") }),
+			Cleanup(func() { panic(cl) }),
+		)
+	}()
+}
+
+func TestNearMissError_Error(t *testing.T) {
+	inner := errors.New("inner")
+	e := &NearMissError{Err: inner, Hint: "OnAs[*T] did not match T"}
+	if e.Error() != "inner: OnAs[*T] did not match T" {
+		t.Fatalf("Error() = %q", e.Error())
+	}
+	if e.Unwrap() != inner {
+		t.Fatalf("Unwrap() = %v", e.Unwrap())
+	}
+	if (&NearMissError{Hint: "only"}).Error() != "only" {
+		t.Fatal("nil Err should return the hint alone")
+	}
+	if (&NearMissError{}).Error() != "" {
+		t.Fatal("empty NearMissError should format as an empty string")
+	}
+}
+
+func TestRun_NearMiss_PointerPanicValueClause(t *testing.T) {
+	e := trycatcherrors.NewValidationError("email", "bad", 1001)
+	err := Run(func() { panic(&e) }, OnAs(func(trycatcherrors.ValidationError) {
+		t.Error("value clause must not match a pointer panic")
+	}))
+	var nm *NearMissError
+	if !errors.As(err, &nm) {
+		t.Fatalf("Expected *NearMissError, got %T %v", err, err)
+	}
+	if !strings.Contains(nm.Hint, "OnAs[ValidationError]") || !strings.Contains(nm.Hint, "*ValidationError") {
+		t.Fatalf("Hint = %q", nm.Hint)
+	}
+	if !strings.Contains(err.Error(), nm.Hint) {
+		t.Fatalf("Error() = %q", err.Error())
+	}
+	var got *trycatcherrors.ValidationError
+	if !errors.As(err, &got) || got.Field != "email" {
+		t.Fatalf("Unwrap should reach the pointer error, got %v", err)
+	}
+}
+
+func TestRun_AnonymousStructClause(t *testing.T) {
+	var got int
+	err := Run(func() { panic(struct{ X int }{X: 7}) },
+		On(func(v struct{ X int }) { got = v.X }),
+	)
+	if err != nil || got != 7 {
+		t.Fatalf("got %d, err %v", got, err)
+	}
+
+	err = Run(func() { panic(&struct{ X int }{X: 1}) },
+		On(func(struct{ X int }) {}),
+	)
+	var nm *NearMissError
+	if !errors.As(err, &nm) {
+		t.Fatalf("Expected *NearMissError, got %T %v", err, err)
+	}
+	if !strings.Contains(nm.Error(), "struct { X int }") || !strings.Contains(nm.Hint, "*struct { X int }") {
+		t.Fatalf("Error() = %q hint %q", nm.Error(), nm.Hint)
+	}
+}
+
+func TestRun_MapExact(t *testing.T) {
+	sentinel := errors.New("root")
+	var later bool
+	err := Run(func() { panic(sentinel) },
+		Map(func(e error) error { return fmt.Errorf("mapped: %w", e) }),
+		Any(func(interface{}) { later = true }),
+	)
+	if later {
+		t.Fatal("Later clauses must not run after Map")
+	}
+	if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), "mapped:") {
+		t.Fatalf("Expected mapped error, got %v", err)
+	}
+
+	err = Run(func() { panic(1) }, Map(func(string) error {
+		t.Error("Map[string] must not match int")
+		return nil
+	}))
+	var pe *PanicError
+	if !errors.As(err, &pe) || pe.Value != 1 {
+		t.Fatalf("Expected unhandled 1, got %v", err)
+	}
+
+	err = Run(func() {
+		panic(trycatcherrors.NewValidationError("email", "bad", 1001))
+	}, MapAs(func(trycatcherrors.ValidationError) error { return nil }))
+	if err != nil {
+		t.Fatalf("nil MapAs return should handle the panic, got %v", err)
+	}
+}
+
+func TestRun_MapAndCleanupPanic_Joined(t *testing.T) {
+	mapped := errors.New("mapped")
+	cl := errors.New("cl")
+	err := Run(func() { panic("x") },
+		Map(func(string) error { return mapped }),
+		Cleanup(func() { panic(cl) }),
+	)
+	if !errors.Is(err, mapped) || !errors.Is(err, cl) {
+		t.Fatalf("Expected both errors, got %v", err)
+	}
+}
+
+func TestRun_OnIs_NonErrorFallsThrough(t *testing.T) {
+	var got interface{}
+	err := Run(func() { panic(7) },
+		OnIs(errors.New("sentinel"), func(error) { t.Error("OnIs matched a non-error panic") }),
+		Any(func(v interface{}) { got = v }),
+	)
+	if err != nil || got != 7 {
+		t.Fatalf("got %v err %v", got, err)
+	}
+}
+
+func TestRun_CleanupPanics_AllJoined(t *testing.T) {
+	a := errors.New("a")
+	b := errors.New("b")
+	err := Run(func() {},
+		Cleanup(func() { panic(a) }),
+		Cleanup(func() { panic(b) }),
+	)
+	if !errors.Is(err, a) || !errors.Is(err, b) {
+		t.Fatalf("Expected both cleanup errors, got %v", err)
+	}
+}
+
+func TestRun1_MapAndCleanupPanic(t *testing.T) {
+	v, err := Run1(func() int {
+		panic(errors.New("x"))
+	}, Map(func(e error) error { return e }))
+	if v != 0 || err == nil {
+		t.Fatalf("translated error: (%d, %v)", v, err)
+	}
+
+	v, err = Run1(func() int {
+		panic("skip")
+	}, Map(func(string) error { return nil }))
+	if v != 0 || err != nil {
+		t.Fatalf("handled panic before return: (%d, %v)", v, err)
+	}
+
+	cl := errors.New("cl")
+	v, err = Run1(func() int { return 42 }, Cleanup(func() { panic(cl) }))
+	if v != 0 || !errors.Is(err, cl) {
+		t.Fatalf("cleanup panic should discard the result: (%d, %v)", v, err)
+	}
+
+	orig := errors.New("orig")
+	defer func() {
+		hp, ok := recover().(*HandlerPanic)
+		if !ok {
+			t.Fatalf("Expected *HandlerPanic from Run1, got %T", hp)
+		}
+		if hp.Value != "boom" || hp.Unwrap() != orig {
+			t.Fatalf("Value %v Unwrap %v", hp.Value, hp.Unwrap())
+		}
+	}()
+	_, _ = Run1(func() int { panic(orig) }, On(func(error) { panic("boom") }))
 }

@@ -62,3 +62,7 @@ var NewAuthError = errtypes.NewAuthError
 
 // NewRateLimitError creates a new RateLimitError.
 var NewRateLimitError = errtypes.NewRateLimitError
+
+// NewBase captures the caller's location and stack for custom error types.
+// Bound directly so attribution matches errtypes.NewBase (no extra stack frame).
+var NewBase = errtypes.NewBase

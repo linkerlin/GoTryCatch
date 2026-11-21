@@ -1,29 +1,30 @@
 // Package gotrycatch provides a generic try-catch exception handling mechanism for Go.
 //
-// This package implements a type-safe exception handling system using Go generics,
-// allowing developers to write more structured error handling code similar to
-// try-catch blocks in other languages.
+// The recommended entry point is Run. Unhandled panics come back as an error:
 //
-// Basic usage:
-//
-//	import "github.com/linkerlin/gotrycatch"
-//
-//	tb := gotrycatch.Try(func() {
-//		// Code that might panic
+//	err := gotrycatch.Run(func() {
 //		panic("something went wrong")
-//	})
+//	},
+//		gotrycatch.On(func(e string) {
+//			fmt.Printf("caught: %s\n", e)
+//		}),
+//		gotrycatch.OnAs(func(e errtypes.DatabaseError) {
+//			// errors.As match; errtypes constructors return values, so use the value type
+//		}),
+//		gotrycatch.Cleanup(func() {
+//			fmt.Println("cleanup")
+//		}),
+//	)
+//	if err != nil {
+//		log.Fatal(err)
+//	}
 //
-//	tb = gotrycatch.Catch[string](tb, func(err string) {
-//		fmt.Printf("Caught string error: %s\n", err)
-//	})
-//
-//	tb.Finally(func() {
-//		fmt.Println("Cleanup code")
-//	})
+// The classic Try/Catch/Finally chain remains supported. See Try.
 package gotrycatch
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"reflect"
@@ -32,13 +33,16 @@ import (
 )
 
 // Version is the current version of the gotrycatch library.
-const Version = "2.0.0"
+const Version = "2.2.0"
 
-// Global debug mode flag (atomic: SetDebug may be called concurrently with Try/Catch)
+// Global debug mode flag (atomic: SetDebug may be called concurrently with Try/Catch).
+// The switch and the output writer are process-wide. Library callers should not toggle
+// them on a request path; turn them on temporarily while diagnosing a match miss.
 var debugMode atomic.Bool
-var debugLogger = log.New(os.Stderr, "[gotrycatch] ", log.LstdFlags)
+var debugLogger atomic.Pointer[log.Logger]
 
 // SetDebug enables or disables debug mode. When enabled, type matching and exception handling details are logged.
+// This flag applies to every user of the package in the process.
 func SetDebug(enabled bool) {
 	debugMode.Store(enabled)
 }
@@ -48,10 +52,30 @@ func IsDebug() bool {
 	return debugMode.Load()
 }
 
+// SetDebugOutput sets the writer used by debug logs. A nil writer restores stderr.
+// The setting applies to every user of the package in the process.
+func SetDebugOutput(w io.Writer) {
+	if w == nil {
+		w = os.Stderr
+	}
+	debugLogger.Store(log.New(w, "[gotrycatch] ", log.LstdFlags))
+}
+
+func currentDebugLogger() *log.Logger {
+	if l := debugLogger.Load(); l != nil {
+		return l
+	}
+	l := log.New(os.Stderr, "[gotrycatch] ", log.LstdFlags)
+	if debugLogger.CompareAndSwap(nil, l) {
+		return l
+	}
+	return debugLogger.Load()
+}
+
 // debugLog outputs debug messages when debug mode is enabled.
 func debugLog(format string, args ...interface{}) {
 	if debugMode.Load() {
-		debugLogger.Printf(format, args...)
+		currentDebugLogger().Printf(format, args...)
 	}
 }
 
@@ -64,28 +88,40 @@ func debugLog(format string, args ...interface{}) {
 type blockCore struct {
 	err     interface{}
 	handled bool
+	pcs     []uintptr // captured at recover time; empty when nothing panicked
 }
 
+// Stack skip counts for runtime.Callers. Frame 0 is Callers itself.
+//
+//	tryCallersSkip, from the defer inside Try / TryWithResult:
+//	  1 callers, 2 defer closure, 3 runtime.gopanic, 4 panic site
+//	runCallersSkip, from dispatchClauses (called by Run's recover defer):
+//	  1 callers, 2 dispatchClauses, 3 Run defer, 4 runtime.gopanic, 5 panic site
+//	cleanupCallersSkip, from the per-cleanup defer inside runCleanups:
+//	  1 callers, 2 that defer, 3 runtime.gopanic, 4 the cleanup function
+const (
+	tryCallersSkip     = 4
+	runCallersSkip     = 5
+	cleanupCallersSkip = 4
+)
+
 // callers captures the calling stack as program counters, for lazy
-// formatting by PanicError.Stack. Called from within the recovering defer,
-// the frames below runtime.gopanic still point at the panic site, so the
-// resulting stack starts at (or near) where the panic happened.
-func callers() []uintptr {
+// formatting by PanicError.Stack. skip follows runtime.Callers: 0 is Callers itself.
+func callers(skip int) []uintptr {
 	const maxDepth = 32
 	pcs := make([]uintptr, maxDepth)
-	n := runtime.Callers(5, pcs)
+	n := runtime.Callers(skip, pcs)
 	return pcs[:n]
 }
 
 // asError bridges the captured panic value to the error world:
-// error panics are returned as-is, other values are wrapped in *PanicError.
-// The classic Try chain does not record a stack (keep the panic path lean);
-// use Run to get a *PanicError with a stack.
+// error panics are returned as-is, other values are wrapped in *PanicError
+// carrying the stack captured when the panic was recovered.
 func (c *blockCore) asError() error {
 	if c == nil || c.err == nil {
 		return nil
 	}
-	return toError(c.err, nil)
+	return toError(c.err, c.pcs)
 }
 
 // dispatch is the shared heart of the Catch family: when an unhandled error is
@@ -234,6 +270,7 @@ func Try(fn func()) *TryBlock {
 		defer func() {
 			if r := recover(); r != nil {
 				tb.err = r
+				tb.pcs = callers(tryCallersSkip)
 				debugLog("Try: captured panic of type %T: %v", r, r)
 			}
 		}()
@@ -287,6 +324,8 @@ func (tb *TryBlock) CatchAny(handler func(interface{})) *TryBlock {
 
 // Finally executes the given function regardless of whether a panic occurred.
 // If there was an unhandled panic, it will be re-thrown after the finally block executes.
+// The re-thrown value is the original panic value, so its stack starts at Finally.
+// Call Err before Finally when the recovered stack is needed.
 func (tb *TryBlock) Finally(fn func()) {
 	if fn == nil {
 		debugLog("Finally: handler is nil, returning without action")
@@ -413,6 +452,7 @@ func TryWithResult[T any](fn func() T) *TryBlockWithResult[T] {
 		defer func() {
 			if r := recover(); r != nil {
 				tb.err = r
+				tb.pcs = callers(tryCallersSkip)
 				debugLog("TryWithResult: captured panic of type %T: %v", r, r)
 			}
 		}()
@@ -462,6 +502,8 @@ func CatchAnyWithResult[T any](tb *TryBlockWithResult[T], handler func(interface
 
 // Finally executes the cleanup function regardless of whether a panic occurred.
 // If there was an unhandled panic, it will be re-thrown after fn executes.
+// The re-thrown value is the original panic value, so its stack starts at Finally.
+// Call Err before Finally when the recovered stack is needed.
 // Returns the result value (or zero value if nil).
 func (tb *TryBlockWithResult[T]) Finally(fn func()) T {
 	if fn == nil {
@@ -503,7 +545,9 @@ func (tb *TryBlockWithResult[T]) OnError(fn func(interface{})) *TryBlockWithResu
 	return tb
 }
 
-// OrElse returns the result if successful, or the defaultValue if an error occurred.
+// OrElse returns the result when no panic occurred, and defaultValue when one did,
+// including a panic that no Catch handler has handled. The error is discarded.
+// Use Result or Run1 when the caller needs to see that error.
 // Also returns defaultValue if the TryBlockWithResult is nil.
 func (tb *TryBlockWithResult[T]) OrElse(defaultValue T) T {
 	if tb == nil || tb.err != nil {
@@ -512,7 +556,9 @@ func (tb *TryBlockWithResult[T]) OrElse(defaultValue T) T {
 	return tb.result
 }
 
-// OrElseGet returns the result if successful, or calls the supplier function to get a default value if an error occurred.
+// OrElseGet returns the result when no panic occurred, or calls supplier when one did,
+// including a panic that no Catch handler has handled. The error is discarded.
+// Use Result or Run1 when the caller needs to see that error.
 // Also calls supplier if the TryBlockWithResult is nil.
 // If supplier is nil, returns the zero value of T.
 func (tb *TryBlockWithResult[T]) OrElseGet(supplier func() T) T {
@@ -524,4 +570,21 @@ func (tb *TryBlockWithResult[T]) OrElseGet(supplier func() T) T {
 		return supplier()
 	}
 	return tb.result
+}
+
+// Result returns the value and a nil error when nothing panicked.
+// An unhandled panic returns the zero value and Err.
+// A panic already handled by Catch or OnError returns the current result and a nil error;
+// the result is often still the zero value, because the handler did not produce a replacement.
+// A nil receiver returns the zero value and a nil error.
+func (tb *TryBlockWithResult[T]) Result() (T, error) {
+	if tb == nil {
+		var zero T
+		return zero, nil
+	}
+	if tb.err != nil && !tb.handled {
+		var zero T
+		return zero, tb.asError()
+	}
+	return tb.result, nil
 }

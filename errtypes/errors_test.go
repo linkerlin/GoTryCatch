@@ -596,7 +596,18 @@ func TestNetworkError_Unwrap(t *testing.T) {
 
 func TestNetworkError_Is(t *testing.T) {
 	err1 := NewNetworkError("http://example.com", 404)
-	_ = err1 // NetworkError doesn't have Is matching with other NetworkErrors
+	err500 := NewNetworkError("http://example.com", 500)
+	same := NewNetworkError("http://example.com", 404)
+
+	if !err1.Is(same) {
+		t.Error("Same URL and status code should match")
+	}
+	if err1.Is(err500) {
+		t.Error("404 and 500 on the same URL must not match")
+	}
+	if !errors.Is(err1, &NetworkError{URL: "http://example.com", StatusCode: 404}) {
+		t.Error("Pointer target with the same URL and status should match")
+	}
 
 	err3 := NewNetworkTimeoutError("http://example.com")
 	err4 := NewNetworkTimeoutError("http://other.com")
@@ -609,6 +620,12 @@ func TestNetworkError_Is(t *testing.T) {
 	// Different URL should not match
 	if err3.Is(err4) {
 		t.Error("Timeout errors with different URLs should not match")
+	}
+	if err1.Is(err3) {
+		t.Error("Status error and timeout for the same URL must not match")
+	}
+	if err1.Is(&NetworkError{URL: err1.URL, StatusCode: err1.StatusCode, Timeout: true}) {
+		t.Error("Timeout is part of the match key")
 	}
 
 	// Non-NetworkError should not match
@@ -901,6 +918,66 @@ func TestRateLimitError_ToJSON(t *testing.T) {
 // ============================================
 // captureCaller defensive branches
 // ============================================
+
+func TestIs_PointerTargets(t *testing.T) {
+	val := NewValidationError("email", "bad", 1001)
+	if !errors.Is(val, &ValidationError{Code: 1001}) {
+		t.Error("pointer ValidationError with the same code should match")
+	}
+	if errors.Is(val, (*ValidationError)(nil)) {
+		t.Error("nil pointer target must not match")
+	}
+	if errors.Is(NewValidationError("a", "b", 0), &ValidationError{Code: 0}) {
+		t.Error("code 0 must not match, including pointer targets")
+	}
+
+	db := NewDatabaseError("SELECT", "users", errors.New("cause"))
+	if !errors.Is(db, &DatabaseError{Operation: "SELECT", Table: "users"}) {
+		t.Error("pointer DatabaseError should match on operation and table")
+	}
+	if !errors.Is(NewBusinessLogicError("rule", "one"), &BusinessLogicError{Rule: "rule"}) {
+		t.Error("pointer BusinessLogicError should match on rule")
+	}
+	if !errors.Is(NewConfigError("k", "v", "r"), &ConfigError{Key: "k"}) {
+		t.Error("pointer ConfigError should match on key")
+	}
+	if !errors.Is(NewAuthError("login", "u", "r"), &AuthError{Operation: "login"}) {
+		t.Error("pointer AuthError should match on operation")
+	}
+	if !errors.Is(NewRateLimitError("api", 1, 2, 3), &RateLimitError{Resource: "api"}) {
+		t.Error("pointer RateLimitError should match on resource")
+	}
+}
+
+func TestIs_NilTarget(t *testing.T) {
+	cases := []error{
+		NewValidationError("f", "m", 1),
+		NewDatabaseError("SELECT", "users", errors.New("cause")),
+		NewNetworkError("http://example.com", 404),
+		NewNetworkTimeoutError("http://example.com"),
+		NewBusinessLogicError("rule", "details"),
+		NewConfigError("k", "v", "reason"),
+		NewAuthError("login", "user", "reason"),
+		NewRateLimitError("api", 1, 2, 3),
+	}
+	for _, err := range cases {
+		if errors.Is(err, nil) {
+			t.Errorf("%T matched a nil target", err)
+		}
+		// errors.Is returns before calling Is when the target is nil.
+		// Call the method so the nil-target guard inside matchIs stays locked.
+		if err.(interface{ Is(error) bool }).Is(nil) {
+			t.Errorf("%T.Is(nil) = true", err)
+		}
+	}
+	val := NewValidationError("email", "bad", 1001)
+	if val.Is(&DatabaseError{Operation: "SELECT", Table: "users"}) {
+		t.Error("pointer of another error type must not match")
+	}
+	if val.Is(errors.New("plain")) {
+		t.Error("plain error must not match")
+	}
+}
 
 func TestCaptureCaller_DefensiveBranches(t *testing.T) {
 	// 越界 skip：runtime.Caller 返回 ok=false → "unknown" 兜底

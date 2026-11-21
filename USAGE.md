@@ -211,7 +211,7 @@ func (e PaymentError) Error() string {
 }
 
 func (e PaymentError) ToMap() map[string]interface{} {
-    m := e.baseMap()
+    m := e.BaseMap()
     m["type"] = "PaymentError"
     m["orderId"] = e.OrderID
     return m
@@ -222,7 +222,9 @@ func NewPaymentError(orderID string) PaymentError {
 }
 ```
 
-`errtypes.NewBase()` 自动捕获调用方位置与堆栈（指向用户调用行）。实现 `Error()`/`ToMap()` 后即可与内置类型同等使用；`ToMap` 可先调用 `baseMap()` 获取公共键。若需封装更深的构造函数链，可参考内置类型在包内直接使用 `newBase(skip)`。
+`errtypes.NewBase()` 自动捕获调用方位置与堆栈（指向 `NewPaymentError` 的调用行）。`ToMap` 从 `BaseMap()` 取公共键：`file`、`line`、`function`、`timestamp`、`stack`。`stack` 与 `file` 是绝对路径，写入日志前自行裁剪。
+
+`errors.Is` 的匹配键：`ValidationError` 比非零 `Code`（`Code == 0` 永不匹配，也不比较 Field）；`DatabaseError` 比 `Operation` + `Table`；`NetworkError` 比 `URL` + `Timeout` + `StatusCode`（同一 URL 的 404 与 500 不是同一个错误）；`BusinessLogicError` 比 `Rule`；`ConfigError` 比 `Key`；`AuthError` 比 `Operation`；`RateLimitError` 比 `Resource`。值目标和指针目标都可以。旧导入路径 `github.com/linkerlin/gotrycatch/errors` 上的 `NewBase` 与 `BaseMap` 可用，归因与直接调用 `errtypes` 一致。
 
 ## 运行示例
 

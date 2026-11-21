@@ -1,6 +1,26 @@
 # GoTryCatch 改进计划
 
-> v1.4 起的改进以《演进方案.md》为准，本文件保留历史记录并追踪新阶段。
+> v1.4 到 v2.0 的方案已落地。v2.1 / v2.2 的细则在本地《演进方案.md》（已加入 .gitignore）。本文件保留勾选记录。
+
+## 第九阶段：v2.2 handler panic 保留原始值 ✅
+
+- [x] `*HandlerPanic`：`Value` 是 handler 抛出的值，`Original` 是它接到的 panic
+- [x] `Unwrap` 走到原始 error；清理同时失败时与 `Cleanup` 字段 `errors.Join`
+- [x] `TestRun_HandlerPanic_StillCleansUp` 改为断言 `*HandlerPanic`
+
+## 第八阶段：v2.1 易用性与可靠性补齐 ✅
+
+- [x] `Cleanup(nil)` 为空子句；多个 Cleanup 各自隔离，全部执行
+- [x] Cleanup panic 进入 `Run` 返回值，并与未处理业务错误 `errors.Join`
+- [x] `Run1(nil)` 与 `Run(nil)` 一样返回 `(零值, nil)`，Cleanup 仍执行
+- [x] `Try` / `TryWithResult` 记录 pcs，`Err()` 的 `*PanicError` 带栈；`Finally` 仍重抛原值
+- [x] `NetworkError.Is` 纳入 `StatusCode`；全部 `Is` 接受非 nil 指针；godoc 写明匹配键与 `Code==0`
+- [x] 导出 `BaseMap`；`errors.NewBase` 直接绑定；USAGE 示例可在包外编译
+- [x] `OnIs`、`Map`、`MapAs`
+- [x] 未处理的值/指针近失配返回 `*NearMissError`；`Any` 接住时仅在调试日志中提示
+- [x] 包注释以 `Run` 开头；`Result()`；`OrElse` godoc；`CatchAsWithResult` 不匹配时的调试日志
+- [x] `SetDebugOutput`（进程级）
+- [x] README 双语、教程、AGENTS、cmd/demo 同步；`Version` → 2.2.0
 
 ## 第七阶段：v2.0 语义升级（易用性 + Go 惯用法）✅
 

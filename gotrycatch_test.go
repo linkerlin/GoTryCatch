@@ -1,9 +1,11 @@
 package gotrycatch
 
 import (
+	"bytes"
 	"errors"
 	"io"
-	"log"
+	"strings"
+	"sync"
 	"testing"
 
 	trycatcherrors "github.com/linkerlin/gotrycatch/errors"
@@ -620,9 +622,15 @@ func TestSetDebug_Concurrent(t *testing.T) {
 	defer SetDebug(originalDebug)
 
 	// 静音调试日志，避免测试输出被并发日志淹没
-	originalLogger := debugLogger
-	debugLogger = log.New(io.Discard, "", 0)
-	defer func() { debugLogger = originalLogger }()
+	originalLogger := debugLogger.Load()
+	SetDebugOutput(io.Discard)
+	defer func() {
+		if originalLogger != nil {
+			debugLogger.Store(originalLogger)
+			return
+		}
+		SetDebugOutput(nil)
+	}()
 
 	const goroutines = 10
 	const iterations = 100
@@ -1655,7 +1663,149 @@ func TestVersion_Exists(t *testing.T) {
 	if Version == "" {
 		t.Error("Version should not be empty")
 	}
-	if Version != "2.0.0" {
-		t.Logf("Version is %s", Version)
+	if Version != "2.2.0" {
+		t.Errorf("Version = %s, want 2.2.0", Version)
 	}
+}
+
+func TestTry_ErrStack(t *testing.T) {
+	err := Try(func() { panic("plain") }).Err()
+	var pe *PanicError
+	if !errors.As(err, &pe) {
+		t.Fatalf("Expected *PanicError, got %T", err)
+	}
+	stack := pe.Stack()
+	if len(stack) == 0 || !strings.Contains(stack[0], "TestTry_ErrStack") {
+		t.Fatalf("Expected panic site in this test, got %v", stack)
+	}
+}
+
+func TestTryWithResult_ErrStack(t *testing.T) {
+	err := TryWithResult(func() int { panic("plain") }).Err()
+	var pe *PanicError
+	if !errors.As(err, &pe) {
+		t.Fatalf("Expected *PanicError, got %T", err)
+	}
+	if len(pe.Stack()) == 0 || !strings.Contains(pe.Stack()[0], "TestTryWithResult_ErrStack") {
+		t.Fatalf("Expected panic site in this test, got %v", pe.Stack())
+	}
+}
+
+func TestResult(t *testing.T) {
+	v, err := TryWithResult(func() int { return 42 }).Result()
+	if v != 42 || err != nil {
+		t.Fatalf("success: got (%d, %v)", v, err)
+	}
+
+	v, err = TryWithResult(func() int { panic("lost") }).Result()
+	if v != 0 || err == nil {
+		t.Fatalf("unhandled: got (%d, %v)", v, err)
+	}
+	var pe *PanicError
+	if !errors.As(err, &pe) || pe.Value != "lost" {
+		t.Fatalf("unhandled error = %v", err)
+	}
+
+	tb := TryWithResult(func() int { panic("handled") })
+	tb = CatchWithResult[int, string](tb, func(string) {})
+	v, err = tb.Result()
+	if err != nil || v != 0 {
+		t.Fatalf("handled: got (%d, %v)", v, err)
+	}
+
+	var nilTb *TryBlockWithResult[int]
+	if v, err = nilTb.Result(); v != 0 || err != nil {
+		t.Fatalf("nil receiver: got (%d, %v)", v, err)
+	}
+}
+
+func TestSetDebugOutput(t *testing.T) {
+	prev := IsDebug()
+	defer SetDebug(prev)
+	defer SetDebugOutput(nil)
+
+	var buf bytes.Buffer
+	SetDebugOutput(&buf)
+	SetDebug(true)
+	tb := Try(func() { panic("x") })
+	_ = Catch[int](tb, func(int) {})
+	if !strings.Contains(buf.String(), "does not match") {
+		t.Fatalf("expected mismatch log, got %q", buf.String())
+	}
+
+	buf.Reset()
+	var buf2 bytes.Buffer
+	SetDebugOutput(&buf2)
+	_ = Catch[int](Try(func() { panic("y") }), func(int) {})
+	if buf.Len() != 0 {
+		t.Fatalf("old buffer still received logs: %q", buf.String())
+	}
+	if !strings.Contains(buf2.String(), "does not match") {
+		t.Fatalf("new buffer = %q", buf2.String())
+	}
+
+	SetDebug(false)
+	SetDebugOutput(nil)
+	buf2.Reset()
+	SetDebug(true)
+	_ = Catch[int](Try(func() { panic("z") }), func(int) {})
+	if buf2.Len() != 0 {
+		t.Fatalf("nil writer should leave the previous buffer, got %q", buf2.String())
+	}
+	SetDebug(false)
+}
+
+func TestCurrentDebugLogger_LazyInit(t *testing.T) {
+	prev := debugLogger.Load()
+	t.Cleanup(func() { debugLogger.Store(prev) })
+
+	debugLogger.Store(nil)
+	first := currentDebugLogger()
+	if first == nil || debugLogger.Load() == nil {
+		t.Fatal("lazy init should publish a logger")
+	}
+	if currentDebugLogger() != debugLogger.Load() {
+		t.Fatal("later calls should see the published logger")
+	}
+
+	debugLogger.Store(nil)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if currentDebugLogger() == nil {
+				t.Error("concurrent lazy init returned nil")
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if debugLogger.Load() == nil {
+		t.Fatal("concurrent lazy init left a nil logger")
+	}
+}
+
+func TestSetDebugOutput_Concurrent(t *testing.T) {
+	prev := IsDebug()
+	defer SetDebug(prev)
+	defer SetDebugOutput(nil)
+	SetDebug(true)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 40; i++ {
+			SetDebugOutput(io.Discard)
+			SetDebugOutput(nil)
+			_ = Run(func() { panic("x") }, On(func(int) {}))
+		}
+	}()
+	for i := 0; i < 40; i++ {
+		SetDebug(i%2 == 0)
+		_ = Try(func() { panic(i) })
+	}
+	<-done
 }

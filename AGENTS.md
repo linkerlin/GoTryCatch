@@ -10,7 +10,7 @@ GoTryCatch 是一个利用 Go 泛型实现类型安全异常处理的 Go 库。�
 
 **模块路径**: `github.com/linkerlin/gotrycatch`
 **Go 版本**: 1.21+（泛型支持所需；`panic(nil)` 检测语义依赖 1.21+）
-**版本**: 1.3.0
+**版本**: 2.2.0
 
 ## 常用命令
 
@@ -50,7 +50,7 @@ go build ./...
 ├── README.md            # 双语文档（英文/中文）
 ├── USAGE.md             # 使用示例
 ├── TODO.md              # 改进计划
-├── 演进方案.md           # 架构审阅与演进路线
+├── 演进方案.md           # 本地演进笔记（.gitignore，不入库）
 ├── 教程.md               # 中文教程（费曼笔法）
 ```
 
@@ -100,15 +100,17 @@ tb = gotrycatch.CatchWithResult[int, string](tb, func(err string) {
     fmt.Println("错误:", err)
 })
 
-result := tb.OrElse(0)  // 有错误时返回默认值
-result := tb.OrElseGet(func() int { return computeDefault() })  // 延迟计算默认值
+result := tb.OrElse(0)  // 有 panic 时返回默认值，错误被丢弃
+result := tb.OrElseGet(func() int { return computeDefault() })  // 延迟计算默认值，同样丢弃错误
+v, err := tb.Result()    // 未处理 panic 以 error 返回
 ```
 
 ### 调试模式
 
 ```go
-gotrycatch.SetDebug(true)   // 开启调试，输出类型匹配日志
-gotrycatch.IsDebug()        // 查询调试状态
+gotrycatch.SetDebug(true)          // 开启调试，输出类型匹配日志（进程级）
+gotrycatch.SetDebugOutput(os.Stderr) // 调试输出；nil 恢复 stderr（进程级）
+gotrycatch.IsDebug()               // 查询调试状态
 ```
 
 ### 断言辅助函数
@@ -155,20 +157,26 @@ err.Is(target)  // bool - 错误匹配判断
 
 ```go
 err := gotrycatch.Run(func() { queryUser(id) },
-    gotrycatch.OnAs(func(e errtypes.DatabaseError) { retry(id) }),  // errors.As 穿透 %w 包装
+    gotrycatch.OnIs(errNotFound, func(error) { /* 只消费这个哨兵 */ }),
+    gotrycatch.OnAs(func(e errtypes.DatabaseError) { retry(id) }),  // errors.As 穿透 %w；用值类型
+    gotrycatch.MapAs(func(e errtypes.DatabaseError) error { return fmt.Errorf("query: %w", e) }),
     gotrycatch.On(func(e errtypes.RateLimitError) { wait(e.RetryAfter) }),
-    gotrycatch.Any(func(v interface{}) { log(v) }),                 // 兜底
+    gotrycatch.Any(func(v interface{}) { log(v) }),                 // 兜底；会盖住值/指针近失配
     gotrycatch.Cleanup(func() { conn.Close() }),                    // 总是执行，LIFO
 )
 if err != nil { /* 未处理 panic 以 error 返回；error 型 panic 直通，其余包装为 *PanicError */ }
 
-v, err := gotrycatch.Run1(func() int { return compute() }, clauses...)  // 带返回值
+v, err := gotrycatch.Run1(func() int { return compute() }, clauses...)  // 带返回值；nil 函数返回 (零值, nil)
 ```
 
-- 实现在 `run.go`：`Clause`/`On`/`OnAs`/`Any`/`Cleanup`/`Run`/`Run1`/`CatchAs`/`CatchAsWithResult`/`PanicError`
-- `TryBlock.Err()` / `TryBlockWithResult.Err()` 把捕获的 panic 桥接为 error
+- 实现在 `run.go`：`Clause`/`On`/`OnAs`/`OnIs`/`Map`/`MapAs`/`Any`/`Cleanup`/`Run`/`Run1`/`CatchAs`/`CatchAsWithResult`/`PanicError`/`HandlerPanic`/`NearMissError`
+- `E` 与 `*E` 是两个 `OnAs`/`MapAs`/`CatchAs` 目标。构造函数返回值。只差指针且未处理时，返回 `*NearMissError`（`Unwrap` 为原错误）
+- `OnAs[error]` / `On[error]` 会消费全部 error。哨兵用 `OnIs`，放在宽子句前面
+- `Cleanup` 都执行。清理 panic 进入 `Run` 的返回值，并与未处理业务错误 `errors.Join`。handler panic 在清理之后以 `*HandlerPanic` 传播（`Value` / `Original`）
+- `TryBlock.Err()` / `TryBlockWithResult.Err()` 把捕获的 panic 桥接为 error；非 error panic 的 `*PanicError` 带捕获栈。`Finally` 重抛原值，栈从重抛点开始，需要栈时先 `Err()`
+- `TryBlockWithResult.Result()` 在未处理时返回 `(零值, Err())`。`OrElse` 丢弃 panic
 - `CanonicalErrorType()` 返回去指针短类型名（Agent 消费）
-- 经典链式 API（Try/Catch/CatchAny/Finally）行为与 v1 完全一致，全量保留
+- 经典链式 API（Try/Catch/CatchAny/Finally）全量保留。`SetDebug` / `SetDebugOutput` 是进程级开关
 
 ## 方法链式调用规则（经典 API）
 
@@ -242,13 +250,15 @@ if err, ok := tb.GetError().(errtypes.ValidationError); ok {
 ## 扩展错误类型
 
 **库内新增类型** 3 步（BaseError 已提供 File/Line/Function/Timestamp/Stack 字段、Unwrap 和 ToMap 公共键）：
-1. 在 `errtypes/errors.go` 中定义结构体：嵌入 `BaseError` + 专有字段，实现 `Error()`, `Is()`, `ToMap()`（先 `m := e.baseMap()` 再加 `type` 和专有键）、`ToJSON()`（一行 `json.Marshal(e.ToMap())`）
-2. 构造函数调用 `newBase(1)`（自动捕获调用方位置与堆栈）
+1. 在 `errtypes/errors.go` 中定义结构体：嵌入 `BaseError` + 专有字段，实现 `Error()`, `Is()`, `ToMap()`（先 `m := e.BaseMap()` 再加 `type` 和专有键）、`ToJSON()`（一行 `json.Marshal(e.ToMap())`）
+2. 构造函数调用 `newBase(1)`（包内函数，自动捕获调用方位置与堆栈）。包外代码用已导出的 `NewBase()`
 3. 在 `errtypes/errors_test.go` 添加测试；如需演示，更新 cmd/demo/main.go 和 README.md
 
-**用户代码自定义类型**：嵌入 `errtypes.BaseError`，构造函数调 `errtypes.NewBase()`（导出版，归因于用户调用行），示例见 USAGE.md「自定义错误类型」。
+**用户代码自定义类型**：嵌入 `errtypes.BaseError`，构造函数调 `errtypes.NewBase()`（归因于用户调用行），`ToMap` 从 `BaseMap()` 起步。示例见 USAGE.md「自定义错误类型」。兼容包 `errors.NewBase` 是直接 var 绑定。
 
-注意：有底层错误的类型需自行实现 `Unwrap()`（覆盖 BaseError 的默认 nil 返回），参见 DatabaseError。新类型只加入 `errtypes` 包；`errors/` 兼容层冻结。
+`Is` 接受值或非 nil 指针。匹配键：`ValidationError` 非零 `Code`（0 永不匹配）、`DatabaseError` 的 Operation+Table、`NetworkError` 的 URL+Timeout+StatusCode、`BusinessLogicError` 的 Rule、`ConfigError` 的 Key、`AuthError` 的 Operation、`RateLimitError` 的 Resource。
+
+注意：有底层错误的类型需自行实现 `Unwrap()`（覆盖 BaseError 的默认 nil 返回），参见 DatabaseError。新类型只加入 `errtypes` 包；`errors/` 兼容层只做别名转发。
 
 ## 文档规范
 

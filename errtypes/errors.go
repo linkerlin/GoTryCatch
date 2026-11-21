@@ -10,12 +10,14 @@
 //   - Timestamp recording
 //
 // To define your own error type, embed BaseError, implement Error/Is/ToMap,
-// and call newBase(1) in your constructor — see any type below for the pattern.
+// call NewBase in your constructor, and start ToMap from BaseMap.
+// See USAGE.md for a complete example.
 package errtypes
 
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"runtime"
 	"time"
 )
@@ -102,8 +104,10 @@ func (e BaseError) Unwrap() error {
 	return nil
 }
 
-// baseMap returns the map keys shared by all error types' ToMap output.
-func (e BaseError) baseMap() map[string]interface{} {
+// BaseMap returns the map keys shared by all error types' ToMap output:
+// file, line, function, timestamp (RFC3339), and stack.
+// Stack entries are absolute paths; trim them before shipping logs.
+func (e BaseError) BaseMap() map[string]interface{} {
 	return map[string]interface{}{
 		"file":      e.File,
 		"line":      e.Line,
@@ -111,6 +115,25 @@ func (e BaseError) baseMap() map[string]interface{} {
 		"timestamp": e.Timestamp.Format(time.RFC3339),
 		"stack":     e.Stack,
 	}
+}
+
+// matchIs compares target as T or *T using eq. A nil pointer does not match.
+// A type switch cannot name *T when T is a type parameter, so the pointer
+// form is unwrapped with reflect before the same comparison.
+func matchIs[T any](e T, target error, eq func(T, T) bool) bool {
+	if target == nil {
+		return false
+	}
+	if t, ok := target.(T); ok {
+		return eq(e, t)
+	}
+	rv := reflect.ValueOf(target)
+	if rv.Kind() == reflect.Ptr && !rv.IsNil() {
+		if t, ok := rv.Elem().Interface().(T); ok {
+			return eq(e, t)
+		}
+	}
+	return false
 }
 
 // ============================================
@@ -134,18 +157,18 @@ func (e ValidationError) Error() string {
 	return fmt.Sprintf("validation error [%d] on field '%s': %s (at %s:%d)", e.Code, e.Field, e.Message, e.File, e.Line)
 }
 
-// Is returns true if the target error matches based on error code.
+// Is reports whether target is a ValidationError, or a pointer to one, with the
+// same non-zero Code. Field and Message are ignored. A Code of 0 never matches,
+// so unset codes do not compare equal.
 func (e ValidationError) Is(target error) bool {
-	t, ok := target.(ValidationError)
-	if !ok {
-		return false
-	}
-	return e.Code != 0 && e.Code == t.Code
+	return matchIs(e, target, func(a, b ValidationError) bool {
+		return a.Code != 0 && a.Code == b.Code
+	})
 }
 
 // ToMap returns structured error information for Agent parsing.
 func (e ValidationError) ToMap() map[string]interface{} {
-	m := e.baseMap()
+	m := e.BaseMap()
 	m["type"] = "ValidationError"
 	m["field"] = e.Field
 	m["message"] = e.Message
@@ -194,13 +217,12 @@ func (e DatabaseError) Unwrap() error {
 	return e.Cause
 }
 
-// Is returns true if the target error matches based on operation and table.
+// Is reports whether target is a DatabaseError, or a pointer to one, with the
+// same Operation and Table. Cause is ignored.
 func (e DatabaseError) Is(target error) bool {
-	t, ok := target.(DatabaseError)
-	if !ok {
-		return false
-	}
-	return e.Operation == t.Operation && e.Table == t.Table
+	return matchIs(e, target, func(a, b DatabaseError) bool {
+		return a.Operation == b.Operation && a.Table == b.Table
+	})
 }
 
 // ToMap returns structured error information.
@@ -209,7 +231,7 @@ func (e DatabaseError) ToMap() map[string]interface{} {
 	if e.Cause != nil {
 		causeStr = e.Cause.Error()
 	}
-	m := e.baseMap()
+	m := e.BaseMap()
 	m["type"] = "DatabaseError"
 	m["operation"] = e.Operation
 	m["table"] = e.Table
@@ -256,18 +278,17 @@ func (e NetworkError) Error() string {
 	return fmt.Sprintf("network error %d when accessing %s (at %s:%d)", e.StatusCode, e.URL, e.File, e.Line)
 }
 
-// Is returns true if the target error matches based on URL and timeout status.
+// Is reports whether target is a NetworkError, or a pointer to one, with the
+// same URL, Timeout, and StatusCode. A 404 and a 500 for the same URL do not match.
 func (e NetworkError) Is(target error) bool {
-	t, ok := target.(NetworkError)
-	if !ok {
-		return false
-	}
-	return e.URL == t.URL && e.Timeout == t.Timeout
+	return matchIs(e, target, func(a, b NetworkError) bool {
+		return a.URL == b.URL && a.Timeout == b.Timeout && a.StatusCode == b.StatusCode
+	})
 }
 
 // ToMap returns structured error information.
 func (e NetworkError) ToMap() map[string]interface{} {
-	m := e.baseMap()
+	m := e.BaseMap()
 	m["type"] = "NetworkError"
 	m["url"] = e.URL
 	m["statusCode"] = e.StatusCode
@@ -317,18 +338,17 @@ func (e BusinessLogicError) Error() string {
 	return fmt.Sprintf("business rule violation: %s - %s (at %s:%d)", e.Rule, e.Details, e.File, e.Line)
 }
 
-// Is returns true if the target error matches based on rule name.
+// Is reports whether target is a BusinessLogicError, or a pointer to one, with
+// the same Rule. Details are ignored.
 func (e BusinessLogicError) Is(target error) bool {
-	t, ok := target.(BusinessLogicError)
-	if !ok {
-		return false
-	}
-	return e.Rule == t.Rule
+	return matchIs(e, target, func(a, b BusinessLogicError) bool {
+		return a.Rule == b.Rule
+	})
 }
 
 // ToMap returns structured error information.
 func (e BusinessLogicError) ToMap() map[string]interface{} {
-	m := e.baseMap()
+	m := e.BaseMap()
 	m["type"] = "BusinessLogicError"
 	m["rule"] = e.Rule
 	m["details"] = e.Details
@@ -370,18 +390,17 @@ func (e ConfigError) Error() string {
 	return fmt.Sprintf("config error on key '%s': %s (value: %q, at %s:%d)", e.Key, e.Reason, e.Value, e.File, e.Line)
 }
 
-// Is returns true if the target error matches based on key name.
+// Is reports whether target is a ConfigError, or a pointer to one, with the
+// same Key. Value and Reason are ignored.
 func (e ConfigError) Is(target error) bool {
-	t, ok := target.(ConfigError)
-	if !ok {
-		return false
-	}
-	return e.Key == t.Key
+	return matchIs(e, target, func(a, b ConfigError) bool {
+		return a.Key == b.Key
+	})
 }
 
 // ToMap returns structured error information.
 func (e ConfigError) ToMap() map[string]interface{} {
-	m := e.baseMap()
+	m := e.BaseMap()
 	m["type"] = "ConfigError"
 	m["key"] = e.Key
 	m["value"] = e.Value
@@ -425,18 +444,17 @@ func (e AuthError) Error() string {
 	return fmt.Sprintf("auth error during %s for user '%s': %s (at %s:%d)", e.Operation, e.User, e.Reason, e.File, e.Line)
 }
 
-// Is returns true if the target error matches based on operation type.
+// Is reports whether target is an AuthError, or a pointer to one, with the
+// same Operation. User and Reason are ignored.
 func (e AuthError) Is(target error) bool {
-	t, ok := target.(AuthError)
-	if !ok {
-		return false
-	}
-	return e.Operation == t.Operation
+	return matchIs(e, target, func(a, b AuthError) bool {
+		return a.Operation == b.Operation
+	})
 }
 
 // ToMap returns structured error information.
 func (e AuthError) ToMap() map[string]interface{} {
-	m := e.baseMap()
+	m := e.BaseMap()
 	m["type"] = "AuthError"
 	m["operation"] = e.Operation
 	m["user"] = e.User
@@ -482,18 +500,17 @@ func (e RateLimitError) Error() string {
 	return fmt.Sprintf("rate limit exceeded on '%s': %d/%d, retry after %ds (at %s:%d)", e.Resource, e.Current, e.Limit, e.RetryAfter, e.File, e.Line)
 }
 
-// Is returns true if the target error matches based on resource name.
+// Is reports whether target is a RateLimitError, or a pointer to one, with the
+// same Resource. Limit, Current, and RetryAfter are ignored.
 func (e RateLimitError) Is(target error) bool {
-	t, ok := target.(RateLimitError)
-	if !ok {
-		return false
-	}
-	return e.Resource == t.Resource
+	return matchIs(e, target, func(a, b RateLimitError) bool {
+		return a.Resource == b.Resource
+	})
 }
 
 // ToMap returns structured error information.
 func (e RateLimitError) ToMap() map[string]interface{} {
-	m := e.baseMap()
+	m := e.BaseMap()
 	m["type"] = "RateLimitError"
 	m["resource"] = e.Resource
 	m["limit"] = e.Limit

@@ -434,10 +434,28 @@ func demo11_v2RunAPI() {
 	if err := tb.Err(); err != nil {
 		fmt.Printf("  Err() 桥接: %v\n", err)
 	}
+
+	// 6. OnIs 只命中哨兵；MapAs 把 panic 翻译成返回的 error
+	missing := errors.New("missing")
+	err = gotrycatch.Run(func() { gotrycatch.Throw(fmt.Errorf("load: %w", missing)) },
+		gotrycatch.OnIs(missing, func(error) {
+			fmt.Println("✓ OnIs 命中 sentinel")
+		}),
+	)
+	fmt.Printf("  OnIs 处理后 err == nil: %v\n", err == nil)
+
+	err = gotrycatch.Run(func() {
+		gotrycatch.Throw(trycatcherrors.NewDatabaseError("SELECT", "users", errors.New("down")))
+	},
+		gotrycatch.MapAs(func(e trycatcherrors.DatabaseError) error {
+			return fmt.Errorf("query %s: %w", e.Table, e)
+		}),
+	)
+	fmt.Printf("  MapAs 翻译后: %v\n", err)
 }
 
 func main() {
-	fmt.Println("GoTryCatch v2.0 - 增强版异常处理库 Demo")
+	fmt.Println("GoTryCatch v2.2 - 增强版异常处理库 Demo")
 	fmt.Println("=========================================")
 
 	demo1_BasicUsage()
@@ -454,7 +472,7 @@ func main() {
 
 	fmt.Println("\n🎉 所有Demo执行完成！")
 	fmt.Println("\n功能摘要:")
-	fmt.Println("  v2 惯用法: Run/Run1 子句式, On/OnAs/Any/Cleanup, CatchAs, Err() 桥接, PanicError")
+	fmt.Println("  v2 惯用法: Run/Run1, On/OnAs/OnIs/Map/MapAs/Any/Cleanup, CatchAs, Err(), PanicError, HandlerPanic")
 	fmt.Println("  1. TryBlock 状态查询: GetError(), HasError(), IsHandled(), String(), GetErrorType(), CanonicalErrorType()")
 	fmt.Println("  2. 调试模式: SetDebug(true), IsDebug()")
 	fmt.Println("  3. 错误信息增强: Stack, File, Line, Function, Timestamp")

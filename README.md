@@ -4,7 +4,7 @@
 
 # GoTryCatch
 
-[![Version](https://img.shields.io/badge/version-2.0.0-blue.svg)](https://github.com/linkerlin/gotrycatch)
+[![Version](https://img.shields.io/badge/version-2.2.0-blue.svg)](https://github.com/linkerlin/gotrycatch)
 [![Go](https://img.shields.io/badge/go-%3E%3D1.21-green.svg)](https://golang.org)
 
 A type-safe exception handling library based on Go generics that brings try-catch-like capabilities to Go.
@@ -16,7 +16,7 @@ A type-safe exception handling library based on Go generics that brings try-catc
 - 🏷️ **Multiple error types**: Built-in common error types (validation, database, network, business logic, auth, config, rate limit)
 - 📊 **Structured output**: All errors support `ToMap()` and `ToJSON()` for easy parsing by agents/logs
 - 🔍 **Rich context**: Errors include file, line, function, timestamp, and stack trace
-- 🔄 **Finally support**: Guarantees cleanup code execution
+- 🔄 **Cleanup**: `Run` registers `Cleanup` with the call. Classic `Finally` runs only when you call it, and a panicking Catch handler never reaches a later `Finally`
 - 🎁 **TryWithResult**: Support for functions with return values and `OnSuccess`/`OnError`/`OrElse` patterns
 - 🐛 **Debug mode**: Optional debug logging for type matching issues
 - 📦 **Zero dependency**: Pure Go implementation, no external dependencies
@@ -33,8 +33,9 @@ Read these before relying on this library in production:
 1. **A panic inside a Catch handler propagates immediately and skips any later `Finally` call**. The chain is plain function calls, not a deferred block. Keep handler bodies non-panicking, or wrap them in their own `Try`.
 2. **A panic inside `Finally` replaces the original error** — same as Go's native `defer`. If `Finally` must run fallible cleanup, guard it with its own recover.
 3. **`Try` does not catch panics from goroutines started inside `fn`**. `recover` only works within the same goroutine; an unhandled panic in a child goroutine still crashes the process.
-4. **`Catch[T]` is an exact type assertion**, not `errors.As`. `panic(&err)` will not match `Catch[Err]` (align value vs pointer), and errors wrapped with `fmt.Errorf("...: %w", err)` will not be unwrapped. Catch the wrapper type, or panic the specific type you intend to catch. Use `CatchAs`/`OnAs` for wrapping-aware matching.
-5. **Run semantics**: a panic inside a handler propagates (after `Cleanup` clauses have run, since they are deferred); a panic inside a `Cleanup` itself replaces whatever was propagating, same as Go's native `defer`. Child goroutine panics are never captured — `recover` is goroutine-local.
+4. **`Catch[T]` and `On[E]` are exact type assertions**, not `errors.As`. `panic(&err)` does not match `Catch[Err]` or `On[Err]`. `CatchAs` / `OnAs` / `MapAs` penetrate `fmt.Errorf("...: %w", err)` wrapping, and `E` and `*E` are different targets. `errtypes` constructors return values, so write the value type in the clause. If nothing handles a clause that differs only by a pointer, `Run` returns `*NearMissError` (its `Unwrap` is the original error). `Any` swallows that hint; turn on `SetDebug` to log it.
+5. **Run cleanups all run**, LIFO, including when one of them panics or a handler panics. A cleanup panic is returned as `Run`'s error and joined with an unhandled business error when both exist. A handler panic propagates after cleanups as `*HandlerPanic`: `Value` is what the handler panicked with, `Original` is the panic it received, and `Unwrap` reaches the original error (and the cleanup error, when there is one). Panics in a child goroutine are never captured.
+6. **`Finally` re-panics the original value**, so the stack of that panic starts at `Finally`. Call `Err` before `Finally` to read the stack captured at the original panic site. `OrElse` / `OrElseGet` replace any panic with the default, handled or not. Use `Result` or `Run1` when the error must stay visible.
 
 ## Installation
 
@@ -77,9 +78,22 @@ func loadUser(id string) error {
 Why it is hard to misuse:
 
 - **Unhandled panics come back as `error`** — silently swallowing is structurally impossible. Error panics pass through unchanged (so `errors.Is/As` work end-to-end); other values are wrapped in `*PanicError`.
-- **Cleanup always runs** — declared inline, no forgotten `Finally`.
+- **Cleanup always runs** — declared inline, LIFO. A cleanup panic comes back on the returned error and does not drop an unhandled business error.
 - **Clauses are ordered values** — no method/function chaining rules to memorize.
 - **`Run1` covers return values**: `v, err := gotrycatch.Run1(fn, clauses...)`.
+
+Sentinel errors use `OnIs`, which does not consume other errors. To turn a matched panic into the `error` you return, use `MapAs`:
+
+```go
+err := gotrycatch.Run(func() { open(path) },
+    gotrycatch.OnIs(os.ErrNotExist, func(error) { useDefault() }),
+    gotrycatch.MapAs(func(e errtypes.DatabaseError) error {
+        return fmt.Errorf("query: %w", e)
+    }),
+)
+```
+
+`OnAs(func(e error))` and `On(func(e error))` match every error and mark it handled. Put `OnIs` before such a clause when only one sentinel should be consumed.
 
 ## Quick Start (classic chain API)
 
@@ -253,12 +267,15 @@ err.Is(target)  // bool - Error matching
 | `Run` | `func Run(fn func(), clauses ...Clause) error` | **v2** Idiomatic clause-based execution; returns unhandled panics as error |
 | `Run1` | `func Run1[T any](fn func() T, clauses ...Clause) (T, error)` | **v2** Run with a return value |
 | `On[E]` | `func On[E any](handler func(E)) Clause` | **v2** Clause: exact-type match (Catch semantics) |
-| `OnAs[E]` | `func OnAs[E error](handler func(E)) Clause` | **v2** Clause: errors.As match, penetrates `%w` wrapping |
+| `OnAs[E]` | `func OnAs[E error](handler func(E)) Clause` | **v2** Clause: errors.As match, penetrates `%w` wrapping. `E` and `*E` are distinct |
+| `OnIs` | `func OnIs(target error, handler func(error)) Clause` | **v2.2** Clause: `errors.Is` match; other errors fall through |
+| `Map[E]` | `func Map[E any](handler func(E) error) Clause` | **v2.2** Exact match; a non-nil return becomes `Run`'s error |
+| `MapAs[E]` | `func MapAs[E error](handler func(E) error) Clause` | **v2.2** errors.As match; a non-nil return becomes `Run`'s error |
 | `Any` | `func Any(handler func(interface{})) Clause` | **v2** Clause: fallback for any panic |
-| `Cleanup` | `func Cleanup(fn func()) Clause` | **v2** Clause: always runs, LIFO, even if a handler panics |
+| `Cleanup` | `func Cleanup(fn func()) Clause` | **v2.2** Always runs, LIFO; a panic here is returned as an error |
 | `Try` | `func Try(fn func()) *TryBlock` | Execute function and capture any panic |
 | `Catch[T]` | `func Catch[T any](tb *TryBlock, handler func(T)) *TryBlock` | Handle panics of exact type T |
-| `CatchAs[E]` | `func CatchAs[E error](tb *TryBlock, handler func(E)) *TryBlock` | **v2** Handle via errors.As (penetrates wrapping, E or *E) |
+| `CatchAs[E]` | `func CatchAs[E error](tb *TryBlock, handler func(E)) *TryBlock` | **v2** errors.As match. `E` and `*E` are distinct targets |
 | `CatchAny` | `func (tb *TryBlock) CatchAny(handler func(interface{})) *TryBlock` | Handle any unhandled panic |
 | `Finally` | `func (tb *TryBlock) Finally(fn func())` | Execute cleanup code |
 
@@ -284,14 +301,16 @@ err.Is(target)  // bool - Error matching
 | `GetResult()` | `T` | Get the result value |
 | `OnSuccess` | `func (tb *TryBlockWithResult[T]) OnSuccess(fn func(T)) *TryBlockWithResult[T]` | Callback on success |
 | `OnError` | `func (tb *TryBlockWithResult[T]) OnError(fn func(interface{})) *TryBlockWithResult[T]` | Callback on error |
-| `OrElse` | `func (tb *TryBlockWithResult[T]) OrElse(defaultValue T) T` | Get result or default |
-| `OrElseGet` | `func (tb *TryBlockWithResult[T]) OrElseGet(supplier func() T) T` | Get result or lazy default |
+| `OrElse` | `func (tb *TryBlockWithResult[T]) OrElse(defaultValue T) T` | Default on any panic, handled or not; the error is discarded |
+| `OrElseGet` | `func (tb *TryBlockWithResult[T]) OrElseGet(supplier func() T) T` | Lazy default on any panic; the error is discarded |
+| `Result` | `func (tb *TryBlockWithResult[T]) Result() (T, error)` | Value plus `Err` for an unhandled panic |
 
 ### Debug & Assertions
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `SetDebug` | `func SetDebug(enabled bool)` | Enable/disable debug logging |
+| `SetDebug` | `func SetDebug(enabled bool)` | Enable/disable debug logging (process-wide) |
+| `SetDebugOutput` | `func SetDebugOutput(w io.Writer)` | Debug writer; nil restores stderr (process-wide) |
 | `IsDebug` | `func IsDebug() bool` | Check debug mode status |
 | `Throw` | `func Throw(err interface{})` | Throw an exception (panic) |
 | `Assert` | `func Assert(condition bool, err interface{})` | Assert condition, throw if false |
@@ -300,7 +319,7 @@ err.Is(target)  // bool - Error matching
 ## Best Practices
 
 1. **Order Catch blocks by specificity**: Most specific types first, generic types later
-2. **Always use Finally**: Ensure resource cleanup
+2. **Prefer `Run` and `Cleanup` for new code**: Classic `Finally` runs only when called
 3. **Use predefined error types**: Prefer structured errors over raw strings/numbers
 4. **Use CatchAny as fallback**: Handle unexpected error types gracefully
 5. **Enable debug mode for troubleshooting**: Use `SetDebug(true)` when type matching doesn't work as expected
@@ -346,9 +365,34 @@ tb = gotrycatch.CatchWithResult[int, string](tb, func(err string) { ... })
 result := tb.OrElse(defaultValue)
 ```
 
-3. Everything else is additive: `Try`/`Catch`/`CatchAny`/`Finally`/`TryWithResult` chains behave exactly as in v1.
+3. Everything else from v1 stays: `Try`/`Catch`/`CatchAny`/`Finally`/`TryWithResult` chains behave as in v1.
 - Can coexist with existing error-handling code
 - Thread-safe for concurrent use
+
+### Behavior changes in 2.2
+
+1. A panic inside `Cleanup` is returned from `Run` (joined with an unhandled business error when both happen). Every cleanup still runs. Code that `recover`s around `Run` specifically to catch a cleanup panic should read the returned error instead.
+2. A panic inside a handler propagates as `*HandlerPanic`. `Value` is the handler's panic, `Original` is the panic it was handling, and `errors.Is` / `errors.As` walk to that original error.
+3. `NetworkError.Is` also compares `StatusCode`. HTTP 404 and 500 for the same URL no longer match. `Is` on every builtin type also accepts a non-nil pointer target.
+4. `Run1(nil)` returns the zero value and nil, same as `Run(nil)`.
+
+`recover()` around `Run` now sees `*HandlerPanic`, not the value the handler panicked with:
+
+```go
+defer func() {
+    hp, ok := recover().(*gotrycatch.HandlerPanic)
+    if !ok {
+        return
+    }
+    fmt.Println(hp.Value)    // "handler blew up"
+    fmt.Println(hp.Original) // the panic the handler was handling
+}()
+_ = gotrycatch.Run(func() {
+    panic(errtypes.NewValidationError("email", "bad", 1))
+}, gotrycatch.On(func(errtypes.ValidationError) {
+    panic("handler blew up")
+}))
+```
 
 ## FAQ
 
@@ -432,7 +476,7 @@ MIT License
 - 🏷️ **七种异常类型**: 内置常用异常类型（验证、数据库、网络、业务逻辑、认证、配置、限流）
 - 📊 **结构化输出**: 所有错误支持 `ToMap()` 和 `ToJSON()`，便于 Agent 解析和日志记录
 - 🔍 **丰富上下文**: 错误自动包含文件名、行号、函数名、时间戳和调用堆栈
-- 🔄 **Finally 支持**: 保证清理代码的执行
+- 🔄 **Cleanup**: `Run` 在同一次调用里注册 `Cleanup`。经典 `Finally` 只有被调用才执行，Catch handler 若先 panic 则轮不到后面的 `Finally`
 - 🎁 **TryWithResult**: 支持带返回值的函数，提供 `OnSuccess`/`OnError`/`OrElse`/`OrElseGet` 模式
 - 🐛 **调试模式**: 可选的调试日志，帮助排查类型匹配问题
 - ⚡ **断言辅助**: `Assert` 和 `AssertNoError` 简化条件检查
@@ -450,8 +494,9 @@ MIT License
 1. **Catch handler 内部发生 panic 会立即向上传播，并跳过之后才调用的 `Finally`**。调用链是普通函数调用而非 defer 块。请保证 handler 本身不 panic，或为其单独包一层 `Try`。
 2. **`Finally` 内部的 panic 会覆盖原始错误**——与 Go 原生 `defer` 语义一致。若 `Finally` 中的清理可能失败，请自行 recover 保护。
 3. **`Try` 不捕获 `fn` 内启动的 goroutine 的 panic**。`recover` 只在同一 goroutine 内有效；子 goroutine 的未处理 panic 仍会崩溃整个进程。
-4. **`Catch[T]` 是精确类型断言，而非 `errors.As`**。`panic(&err)` 无法匹配 `Catch[Err]`（注意值与指针对齐）；用 `fmt.Errorf("...: %w", err)` 包装过的错误也不会被解包。请捕获包装类型，或直接 panic 你打算捕获的具体类型。需要穿透包装请用 `CatchAs`/`OnAs`。
-5. **Run 语义**：handler 内的 panic 会向外传播（但 `Cleanup` 子句已通过 defer 注册，仍会执行）；`Cleanup` 自身的 panic 会覆盖正在传播的错误——与 Go 原生 `defer` 一致。子 goroutine 的 panic 永远无法被捕获——`recover` 是 goroutine 局部的。
+4. **`Catch[T]` 与 `On[E]` 是精确类型断言，不是 `errors.As`**。`panic(&err)` 匹配不了 `Catch[Err]` 或 `On[Err]`。`CatchAs` / `OnAs` / `MapAs` 能穿透 `fmt.Errorf("...: %w", err)`，但 `E` 和 `*E` 仍是两个目标。`errtypes` 的构造函数返回值类型，子句请写值类型。若一个子句只差一颗指针且最终没人处理，`Run` 返回 `*NearMissError`（`Unwrap` 是原来的错误）。`Any` 会盖住这条提示；打开 `SetDebug` 可以在日志里看到。
+5. **`Cleanup` 都会执行**，顺序是 LIFO；其中一个 panic，其余仍会执行。清理 panic 成为 `Run` 的返回错误；若同时还有未处理的业务错误，两者用 `errors.Join` 合在一起。handler 内的 panic 在清理之后继续向外传播，类型是 `*HandlerPanic`：`Value` 是 handler 抛出的值，`Original` 是它接到的那次 panic，`Unwrap` 能走到原来的 error（清理也失败时一并带上）。子 goroutine 的 panic 捕获不到。
+6. **`Finally` 重抛的是原来的值**，新的栈从 `Finally` 开始。要看捕获现场的栈，先调用 `Err` 再调用 `Finally`。`OrElse` / `OrElseGet` 会用默认值换掉任何 panic，不论是否已经处理。需要看见错误时用 `Result` 或 `Run1`。
 
 ## 安装
 
@@ -493,9 +538,22 @@ func loadUser(id string) error {
 为什么难以误用：
 
 - **未处理的 panic 以 `error` 返回**——在结构上不可能静默吞错。error 型 panic 原样直通（`errors.Is/As` 全链路可用）；其他值包装为 `*PanicError`。
-- **Cleanup 总是执行**——内联声明，不存在忘记 `Finally` 的问题。
+- **Cleanup 总是执行**——内联声明，LIFO。清理函数自己的 panic 回到返回的 error 上，不会把未处理的业务错误冲掉。
 - **子句是有序的值**——无需记忆方法/函数混链规则。
 - **`Run1` 支持返回值**：`v, err := gotrycatch.Run1(fn, clauses...)`。
+
+哨兵错误用 `OnIs`，它不会把别的错误一起吃掉。要把命中的 panic 翻译成你要返回的 `error`，用 `MapAs`：
+
+```go
+err := gotrycatch.Run(func() { open(path) },
+    gotrycatch.OnIs(os.ErrNotExist, func(error) { useDefault() }),
+    gotrycatch.MapAs(func(e errtypes.DatabaseError) error {
+        return fmt.Errorf("query: %w", e)
+    }),
+)
+```
+
+`OnAs(func(e error))` 和 `On(func(e error))` 会匹配每一个 error，并视为已处理。只想消费一个哨兵时，把 `OnIs` 放在这种宽子句前面。
 
 ## 快速开始（经典链式 API）
 
@@ -674,12 +732,15 @@ err.Is(target)  // bool - 错误匹配
 | `Run` | `func Run(fn func(), clauses ...Clause) error` | **v2** 惯用法子句式执行；未处理 panic 以 error 返回 |
 | `Run1` | `func Run1[T any](fn func() T, clauses ...Clause) (T, error)` | **v2** 带返回值的 Run |
 | `On[E]` | `func On[E any](handler func(E)) Clause` | **v2** 子句：精确类型匹配（Catch 语义） |
-| `OnAs[E]` | `func OnAs[E error](handler func(E)) Clause` | **v2** 子句：errors.As 匹配，穿透 `%w` 包装 |
+| `OnAs[E]` | `func OnAs[E error](handler func(E)) Clause` | **v2** 子句：errors.As 匹配，穿透 `%w` 包装。`E` 与 `*E` 是不同目标 |
+| `OnIs` | `func OnIs(target error, handler func(error)) Clause` | **v2.2** 子句：`errors.Is` 匹配；其他错误继续往后 |
+| `Map[E]` | `func Map[E any](handler func(E) error) Clause` | **v2.2** 精确匹配；handler 返回的非 nil error 成为 `Run` 的结果 |
+| `MapAs[E]` | `func MapAs[E error](handler func(E) error) Clause` | **v2.2** errors.As 匹配；handler 返回的非 nil error 成为 `Run` 的结果 |
 | `Any` | `func Any(handler func(interface{})) Clause` | **v2** 子句：任意 panic 兜底 |
-| `Cleanup` | `func Cleanup(fn func()) Clause` | **v2** 子句：总是执行、LIFO、handler panic 也不跳过 |
+| `Cleanup` | `func Cleanup(fn func()) Clause` | **v2.2** 总是执行、LIFO；这里的 panic 变成返回的 error |
 | `Try` | `func Try(fn func()) *TryBlock` | 执行函数并捕获 panic |
 | `Catch[T]` | `func Catch[T any](tb *TryBlock, handler func(T)) *TryBlock` | 处理精确类型 T 的异常 |
-| `CatchAs[E]` | `func CatchAs[E error](tb *TryBlock, handler func(E)) *TryBlock` | **v2** errors.As 匹配（穿透包装、E 或 *E） |
+| `CatchAs[E]` | `func CatchAs[E error](tb *TryBlock, handler func(E)) *TryBlock` | **v2** errors.As 匹配。`E` 与 `*E` 是不同目标 |
 | `CatchAny` | `func (tb *TryBlock) CatchAny(handler func(interface{})) *TryBlock` | 处理任何未处理的异常 |
 | `Finally` | `func (tb *TryBlock) Finally(fn func())` | 执行清理代码 |
 
@@ -705,14 +766,16 @@ err.Is(target)  // bool - 错误匹配
 | `GetResult()` | `T` | 获取结果值 |
 | `OnSuccess` | `func (tb *TryBlockWithResult[T]) OnSuccess(fn func(T)) *TryBlockWithResult[T]` | 成功时回调 |
 | `OnError` | `func (tb *TryBlockWithResult[T]) OnError(fn func(interface{})) *TryBlockWithResult[T]` | 错误时回调 |
-| `OrElse` | `func (tb *TryBlockWithResult[T]) OrElse(defaultValue T) T` | 获取结果或默认值 |
-| `OrElseGet` | `func (tb *TryBlockWithResult[T]) OrElseGet(supplier func() T) T` | 获取结果或延迟计算默认值 |
+| `OrElse` | `func (tb *TryBlockWithResult[T]) OrElse(defaultValue T) T` | 任何 panic 都换成默认值（含未处理的）；错误被丢弃 |
+| `OrElseGet` | `func (tb *TryBlockWithResult[T]) OrElseGet(supplier func() T) T` | 任何 panic 都延迟计算默认值；错误被丢弃 |
+| `Result` | `func (tb *TryBlockWithResult[T]) Result() (T, error)` | 返回值和错误；未处理 panic 经 `Err` 返回 |
 
 ### 调试与断言
 
 | 函数 | 签名 | 说明 |
 |------|------|------|
-| `SetDebug` | `func SetDebug(enabled bool)` | 开启/关闭调试日志 |
+| `SetDebug` | `func SetDebug(enabled bool)` | 开启/关闭调试日志（整个进程） |
+| `SetDebugOutput` | `func SetDebugOutput(w io.Writer)` | 调试输出；nil 恢复 stderr（整个进程） |
 | `IsDebug` | `func IsDebug() bool` | 查询调试模式状态 |
 | `Throw` | `func Throw(err interface{})` | 抛出异常（panic） |
 | `Assert` | `func Assert(condition bool, err interface{})` | 条件断言，false 时抛出 |
@@ -721,7 +784,7 @@ err.Is(target)  // bool - 错误匹配
 ## 最佳实践
 
 1. **按特定性排序 Catch 块**: 将最具体的异常类型放在前面，通用类型放在后面
-2. **总是使用 Finally**: 确保资源清理代码被执行
+2. **新代码优先用 `Run` 和 `Cleanup`**: 经典 `Finally` 只有被调用才执行
 3. **使用预定义异常类型**: 优先使用库提供的异常类型，而不是原始字符串或数字
 4. **使用 CatchAny 作为兜底**: 优雅地处理未预期的错误类型
 5. **调试时开启调试模式**: 当类型匹配不符合预期时，使用 `SetDebug(true)` 排查
@@ -767,9 +830,34 @@ tb = gotrycatch.CatchWithResult[int, string](tb, func(err string) { ... })
 result := tb.OrElse(defaultValue)
 ```
 
-3. 其余全部是增量：`Try`/`Catch`/`CatchAny`/`Finally`/`TryWithResult` 链式行为与 v1 完全一致。
+3. v1 的其余部分保持不变：`Try`/`Catch`/`CatchAny`/`Finally`/`TryWithResult` 链式行为与 v1 一致。
 - 可以与现有的错误处理代码共存
 - 支持并发安全使用
+
+### 2.2 的行为变化
+
+1. `Cleanup` 里的 panic 从 `Run` 返回（若同时有未处理的业务错误，用 `errors.Join` 合在一起）。其余 Cleanup 仍会执行。以前在 `Run` 外层 `recover` 专门等清理 panic 的代码，改为检查返回的 error。
+2. handler 里的 panic 以 `*HandlerPanic` 向外传播。`Value` 是 handler 抛出的值，`Original` 是它正在处理的 panic，`errors.Is` / `errors.As` 能走到原来的 error。
+3. `NetworkError.Is` 同时比较 `StatusCode`。同一 URL 的 HTTP 404 和 500 不再算同一个错误。内置类型的 `Is` 也接受非 nil 指针目标。
+4. `Run1(nil)` 返回零值和 nil，与 `Run(nil)` 相同。
+
+包在 `Run` 外面的 `recover()` 现在得到 `*HandlerPanic`，不再是 handler 抛出的原值：
+
+```go
+defer func() {
+    hp, ok := recover().(*gotrycatch.HandlerPanic)
+    if !ok {
+        return
+    }
+    fmt.Println(hp.Value)    // "handler blew up"
+    fmt.Println(hp.Original) // handler 正在处理的那次 panic
+}()
+_ = gotrycatch.Run(func() {
+    panic(errtypes.NewValidationError("email", "bad", 1))
+}, gotrycatch.On(func(errtypes.ValidationError) {
+    panic("handler blew up")
+}))
+```
 
 ## 常见问题 (FAQ)
 
