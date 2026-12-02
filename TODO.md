@@ -1,6 +1,12 @@
 # GoTryCatch 改进计划
 
-> v1.4 到 v2.0 的方案已落地。v2.1 – v2.4 的演进评估在本地《演进方案.md》（已加入 .gitignore）。本文件保留勾选记录。
+> v1.4 到 v2.0 的方案已落地。v2.1 – v2.5 的演进评估在本地《演进方案.md》（已加入 .gitignore）。本文件保留勾选记录。
+
+## 第十二阶段：v2.5 行为修正（零值 Is 护栏与 Try(nil) 对齐）✅
+
+- [x] `errtypes` 其余 6 种内置类型（`DatabaseError`、`NetworkError`、`BusinessLogicError`、`ConfigError`、`AuthError`、`RateLimitError`）的 `Is` 补齐非空关键字段护栏，防止零值结构体互认
+- [x] `Try(nil)` 与 `TryWithResult(nil)` 改为返回无错误的空块，与 `Run(nil)` / `Run1(nil)` 对齐
+- [x] `Version` → `2.5.0`；更新 `TestIs_ZeroValueGuard`、`TestTry_NilFn_And_ErrorPanicSkipsStack` 及全仓文档
 
 ## 第十一阶段：v2.4 标准库互操作与开发者体验增强 ✅
 

@@ -1663,8 +1663,8 @@ func TestVersion_Exists(t *testing.T) {
 	if Version == "" {
 		t.Error("Version should not be empty")
 	}
-	if Version != "2.4.0" {
-		t.Errorf("Version = %s, want 2.4.0", Version)
+	if Version != "2.5.0" {
+		t.Errorf("Version = %s, want 2.5.0", Version)
 	}
 }
 
@@ -1811,14 +1811,17 @@ func TestSetDebugOutput_Concurrent(t *testing.T) {
 }
 
 func TestTry_NilFn_And_ErrorPanicSkipsStack(t *testing.T) {
-	// Try(nil) / TryWithResult(nil) capture nil-pointer runtime error as panic
+	// v2.5: Try(nil) / TryWithResult(nil) are no-ops consistent with Run(nil) / Run1(nil)
 	tb := Try(nil)
-	if !tb.HasError() {
-		t.Error("Expected Try(nil) to capture nil-pointer panic")
+	if tb == nil || tb.HasError() || tb.Err() != nil {
+		t.Errorf("Expected Try(nil) to return empty TryBlock without error, got %v", tb)
 	}
 	tbr := TryWithResult[int](nil)
-	if !tbr.HasError() {
-		t.Error("Expected TryWithResult(nil) to capture nil-pointer panic")
+	if tbr == nil || tbr.HasError() || tbr.Err() != nil {
+		t.Errorf("Expected TryWithResult(nil) to return empty TryBlockWithResult, got %v", tbr)
+	}
+	if v, err := tbr.Result(); v != 0 || err != nil {
+		t.Errorf("Expected (0, nil) from TryWithResult(nil).Result(), got (%d, %v)", v, err)
 	}
 
 	// Error panics skip redundant stack capture since Err() passes them through as-is

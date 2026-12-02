@@ -260,10 +260,11 @@ func (e DatabaseError) Unwrap() error {
 }
 
 // Is reports whether target is a DatabaseError, or a pointer to one, with the
-// same Operation and Table. Cause is ignored.
+// same non-empty Operation and Table. Cause is ignored. Empty Operation or Table
+// never matches so zero values do not compare equal.
 func (e DatabaseError) Is(target error) bool {
 	return matchIs(e, target, func(a, b DatabaseError) bool {
-		return a.Operation == b.Operation && a.Table == b.Table
+		return a.Operation != "" && a.Table != "" && a.Operation == b.Operation && a.Table == b.Table
 	})
 }
 
@@ -354,10 +355,11 @@ func (e NetworkError) WithCause(cause error) NetworkError {
 }
 
 // Is reports whether target is a NetworkError, or a pointer to one, with the
-// same URL, Timeout, and StatusCode. A 404 and a 500 for the same URL do not match.
+// same non-empty URL, Timeout, and StatusCode. A 404 and a 500 for the same URL
+// do not match, and an empty URL never matches.
 func (e NetworkError) Is(target error) bool {
 	return matchIs(e, target, func(a, b NetworkError) bool {
-		return a.URL == b.URL && a.Timeout == b.Timeout && a.StatusCode == b.StatusCode
+		return a.URL != "" && a.URL == b.URL && a.Timeout == b.Timeout && a.StatusCode == b.StatusCode
 	})
 }
 
@@ -432,10 +434,10 @@ func (e BusinessLogicError) Error() string {
 }
 
 // Is reports whether target is a BusinessLogicError, or a pointer to one, with
-// the same Rule. Details are ignored.
+// the same non-empty Rule. Details are ignored. Empty Rule never matches.
 func (e BusinessLogicError) Is(target error) bool {
 	return matchIs(e, target, func(a, b BusinessLogicError) bool {
-		return a.Rule == b.Rule
+		return a.Rule != "" && a.Rule == b.Rule
 	})
 }
 
@@ -517,10 +519,10 @@ func (e ConfigError) WithCause(cause error) ConfigError {
 }
 
 // Is reports whether target is a ConfigError, or a pointer to one, with the
-// same Key. Value and Reason are ignored.
+// same non-empty Key. Value and Reason are ignored. Empty Key never matches.
 func (e ConfigError) Is(target error) bool {
 	return matchIs(e, target, func(a, b ConfigError) bool {
-		return a.Key == b.Key
+		return a.Key != "" && a.Key == b.Key
 	})
 }
 
@@ -607,10 +609,10 @@ func (e AuthError) WithCause(cause error) AuthError {
 }
 
 // Is reports whether target is an AuthError, or a pointer to one, with the
-// same Operation. User and Reason are ignored.
+// same non-empty Operation. User and Reason are ignored. Empty Operation never matches.
 func (e AuthError) Is(target error) bool {
 	return matchIs(e, target, func(a, b AuthError) bool {
-		return a.Operation == b.Operation
+		return a.Operation != "" && a.Operation == b.Operation
 	})
 }
 
@@ -681,10 +683,10 @@ func (e RateLimitError) Error() string {
 }
 
 // Is reports whether target is a RateLimitError, or a pointer to one, with the
-// same Resource. Limit, Current, and RetryAfter are ignored.
+// same non-empty Resource. Limit, Current, and RetryAfter are ignored. Empty Resource never matches.
 func (e RateLimitError) Is(target error) bool {
 	return matchIs(e, target, func(a, b RateLimitError) bool {
-		return a.Resource == b.Resource
+		return a.Resource != "" && a.Resource == b.Resource
 	})
 }
 

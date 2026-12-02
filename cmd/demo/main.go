@@ -474,7 +474,7 @@ func demo11_v2RunAPI() {
 }
 
 func main() {
-	fmt.Println("GoTryCatch v2.4 - 增强版异常处理库 Demo")
+	fmt.Println("GoTryCatch v2.5 - 增强版异常处理库 Demo")
 	fmt.Println("=========================================")
 
 	demo1_BasicUsage()

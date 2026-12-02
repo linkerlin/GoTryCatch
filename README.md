@@ -4,7 +4,7 @@
 
 # GoTryCatch
 
-[![Version](https://img.shields.io/badge/version-2.4.0-blue.svg)](https://github.com/linkerlin/gotrycatch)
+[![Version](https://img.shields.io/badge/version-2.5.0-blue.svg)](https://github.com/linkerlin/gotrycatch)
 [![Go](https://img.shields.io/badge/go-%3E%3D1.21-green.svg)](https://golang.org)
 
 A type-safe exception handling library based on Go generics that brings try-catch-like capabilities to Go.
@@ -392,7 +392,7 @@ result := tb.OrElse(defaultValue)
 - Can coexist with existing error-handling code
 - Thread-safe for concurrent use
 
-### Behavior changes & highlights in 2.2 – 2.4
+### Behavior changes & highlights in 2.2 – 2.5
 
 1. **`Cleanup` isolation (2.2)**: A panic inside `Cleanup` is returned from `Run` (joined with an unhandled business error when both happen). Every cleanup still runs LIFO.
 2. **`HandlerPanic` & stack (2.2 / 2.3)**: A panic inside a handler propagates as `*HandlerPanic` (`Value`, `Original`, `Cleanup`, `Stack()`). In 2.3, `HandlerPanic.Error()` also reports `Cleanup` when non-nil.
@@ -400,6 +400,7 @@ result := tb.OrElse(defaultValue)
 4. **`Run1(nil)` (2.2)**: returns zero value and nil, same as `Run(nil)`.
 5. **`MapIs` & `NearMissError` tree scan (2.3)**: `MapIs` translates `errors.Is` matches into returned errors; `NearMissError` now scans inside `%w` and `errors.Join` chains for `OnAs`/`MapAs` without cross-package name false positives.
 6. **Stdlib interoperability & faster error capture (2.4)**: `errtypes` uses a single stack walk (`newBase`), implements `json.Marshaler` (`MarshalJSON` = `ToJSON()`) and `slog.LogValuer` (`LogValue()`), adds optional `.WithCause(err)`/`Unwrap()` to `NetworkError`/`ConfigError`/`AuthError`, and adds `Must[T]`/`MustMsg[T]`. `gotrycatch/v2/errors` is marked `Deprecated` (use `errtypes`).
+7. **Zero-value `Is` guards & `Try(nil)` alignment (2.5 — behavior fixes)**: All 7 builtin `errtypes` errors reject empty/zero match keys in `Is` (e.g., empty `Operation`/`Table`, `URL`, `Rule`, `Key`, or `Resource` never matches); `Try(nil)` and `TryWithResult(nil)` are now no-ops returning empty blocks without error, matching `Run(nil)` and `Run1(nil)`.
 
 `recover()` around `Run` sees `*HandlerPanic`, not the raw value the handler panicked with:
 
@@ -881,7 +882,7 @@ result := tb.OrElse(defaultValue)
 - 可以与现有的错误处理代码共存
 - 支持并发安全使用
 
-### 2.2 – 2.4 的行为变化与特性增强
+### 2.2 – 2.5 的行为变化与特性增强
 
 1. **`Cleanup` 隔离（2.2）**：`Cleanup` 里的 panic 从 `Run` 返回（若同时有未处理的业务错误，用 `errors.Join` 合在一起）。其余 Cleanup 仍按 LIFO 执行。
 2. **`HandlerPanic` 与堆栈（2.2 / 2.3）**：handler 里的 panic 以 `*HandlerPanic` 向外传播（`Value`、`Original`、`Cleanup`、`Stack()`）。自 2.3 起，若同时存在清理失败，`HandlerPanic.Error()` 也会一并输出清理错误。
@@ -889,6 +890,7 @@ result := tb.OrElse(defaultValue)
 4. **`Run1(nil)`（2.2）**：返回零值和 nil，与 `Run(nil)` 相同。
 5. **`MapIs` 与 `NearMissError` 树扫描（2.3）**：`MapIs` 支持按 `errors.Is` 将哨兵错误翻译为返回值；`OnAs`/`MapAs` 的 `NearMissError` 提示可穿透 `%w` 与 `errors.Join` 树检查，且不再跨包同名误报。
 6. **标准库互操作与单次抓栈优化（2.4）**：`errtypes` 合并为单次调用栈抓取（`newBase`），实现 `json.Marshaler`（`MarshalJSON` 与 `ToJSON()` 一致）与 `slog.LogValuer`（`LogValue()`），为 `NetworkError`/`ConfigError`/`AuthError` 增设可选 `.WithCause(err)`/`Unwrap()`，并新增泛型桥接 `Must[T]`/`MustMsg[T]`；`gotrycatch/v2/errors` 标注 `Deprecated`。
+7. **零值 `Is` 护栏与 `Try(nil)` 对齐（2.5 — 行为修正）**：全部 7 种 `errtypes` 内置错误的 `Is` 均拒绝空/零值匹配键（空 `Operation`/`Table`、`URL`、`Rule`、`Key`、`Resource` 与零 `Code` 互不匹配）；`Try(nil)` 与 `TryWithResult(nil)` 改为返回无错误的空块，与 `Run(nil)` / `Run1(nil)` 一致。
 
 包在 `Run` 外面的 `recover()` 得到 `*HandlerPanic`，不再是 handler 抛出的原值：
 

@@ -90,7 +90,7 @@ func main() {
 
 | 函数/方法 | 签名 | 说明 |
 |-----------|------|------|
-| `Try` | `func Try(fn func()) *TryBlock` | 执行非 nil 函数并捕获 panic |
+| `Try` | `func Try(fn func()) *TryBlock` | 执行函数并捕获 panic；`Try(nil)` 为空操作返回空块 |
 | `Catch[T]` | `func Catch[T any](tb *TryBlock, handler func(T)) *TryBlock` | 精确类型捕获（函数形式） |
 | `CatchAs[E]` | `func CatchAs[E error](tb *TryBlock, handler func(E)) *TryBlock` | `errors.As` 穿透捕获（函数形式） |
 | `CatchAny` | `func (tb *TryBlock) CatchAny(handler func(interface{})) *TryBlock` | 兜底捕获方法（可链式） |
@@ -125,12 +125,12 @@ func main() {
 | 类型 | 专有字段 | 构造函数 | `Is` 匹配键 |
 |------|----------|----------|-------------|
 | `ValidationError` | Field, Message, Code | `NewValidationError(field, message, code)` | 非零 `Code`（`0` 永不匹配） |
-| `DatabaseError` | Operation, Table, Cause | `NewDatabaseError(operation, table, cause)` | `Operation` + `Table`（支持 `Unwrap()`） |
-| `NetworkError` | URL, StatusCode, Timeout, Cause | `NewNetworkError(url, code)` / `NewNetworkTimeoutError(url)` / `.WithCause(err)` | `URL` + `Timeout` + `StatusCode` |
-| `BusinessLogicError` | Rule, Details | `NewBusinessLogicError(rule, details)` | `Rule` |
-| `ConfigError` | Key, Value, Reason, Cause | `NewConfigError(key, value, reason)` / `.WithCause(err)` | `Key`（注：`Value` 会记入日志，密钥请传 `"***"`） |
-| `AuthError` | Operation, User, Reason, Cause | `NewAuthError(operation, user, reason)` / `.WithCause(err)` | `Operation` |
-| `RateLimitError` | Resource, Limit, Current, RetryAfter | `NewRateLimitError(resource, limit, current, retryAfter)` | `Resource` |
+| `DatabaseError` | Operation, Table, Cause | `NewDatabaseError(operation, table, cause)` | 非空 `Operation` + `Table`（支持 `Unwrap()`） |
+| `NetworkError` | URL, StatusCode, Timeout, Cause | `NewNetworkError(url, code)` / `NewNetworkTimeoutError(url)` / `.WithCause(err)` | 非空 `URL` + `Timeout` + `StatusCode` |
+| `BusinessLogicError` | Rule, Details | `NewBusinessLogicError(rule, details)` | 非空 `Rule` |
+| `ConfigError` | Key, Value, Reason, Cause | `NewConfigError(key, value, reason)` / `.WithCause(err)` | 非空 `Key`（注：`Value` 会记入日志，密钥请传 `"***"`） |
+| `AuthError` | Operation, User, Reason, Cause | `NewAuthError(operation, user, reason)` / `.WithCause(err)` | 非空 `Operation` |
+| `RateLimitError` | Resource, Limit, Current, RetryAfter | `NewRateLimitError(resource, limit, current, retryAfter)` | 非空 `Resource` |
 
 通用方法：`Error() string`、`ToMap() map[string]interface{}`、`ToJSON() ([]byte, error)`、`MarshalJSON() ([]byte, error)`、`LogValue() slog.Value`（实现 `slog.LogValuer`）、`Unwrap() error`、`Is(target error) bool`（同时接受值与非 nil 指针）。
 
@@ -215,6 +215,6 @@ gotrycatch/
 
 ## 版本与依赖
 
-- **版本**: `2.4.0`（模块路径 `github.com/linkerlin/gotrycatch/v2`）
+- **版本**: `2.5.0`（模块路径 `github.com/linkerlin/gotrycatch/v2`）
 - **Go 版本要求**: `1.21+`（泛型与 `panic(nil)` / `errors.Join` 语义）
 - **外部依赖**: 仅 Go 标准库

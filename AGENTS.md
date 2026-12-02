@@ -10,7 +10,7 @@ GoTryCatch 是一个利用 Go 泛型实现类型安全异常处理的 Go 库。�
 
 **模块路径**: `github.com/linkerlin/gotrycatch/v2`
 **Go 版本**: 1.21+（泛型支持、`panic(nil)` 检测、`errors.Join` 与 `log/slog` 依赖 1.21+）
-**版本**: 2.4.0
+**版本**: 2.5.0
 
 ## 常用命令
 
@@ -262,7 +262,7 @@ if err, ok := tb.GetError().(errtypes.ValidationError); ok {
 
 **用户代码自定义类型**：嵌入 `errtypes.BaseError`，构造函数调 `errtypes.NewBase()`（归因于用户调用行），`ToMap` 从 `BaseMap()` 起步。示例见 USAGE.md「自定义错误类型」。兼容包 `errors.NewBase` 是直接 var 绑定。
 
-`Is` 接受值或非 nil 指针。匹配键：`ValidationError` 非零 `Code`（0 永不匹配）、`DatabaseError` 的 Operation+Table、`NetworkError` 的 URL+Timeout+StatusCode、`BusinessLogicError` 的 Rule、`ConfigError` 的 Key、`AuthError` 的 Operation、`RateLimitError` 的 Resource。
+`Is` 接受值或非 nil 指针，且所有类型均拒绝空/零值匹配键：`ValidationError` 非零 `Code`（0 永不匹配）、`DatabaseError` 非空 Operation+Table、`NetworkError` 非空 URL+Timeout+StatusCode、`BusinessLogicError` 非空 Rule、`ConfigError` 非空 Key、`AuthError` 非空 Operation、`RateLimitError` 非空 Resource。
 
 注意：有底层错误的类型需自行实现 `Unwrap()`（覆盖 BaseError 的默认 nil 返回），参见 DatabaseError。新类型只加入 `errtypes` 包；`errors/` 兼容层只做别名转发。
 

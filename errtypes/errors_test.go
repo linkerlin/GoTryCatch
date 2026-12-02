@@ -1149,3 +1149,29 @@ func TestWithCause_UnwrapAndError(t *testing.T) {
 		t.Fatalf("AuthError text/map = %q / %v", ae.Error(), ae.ToMap())
 	}
 }
+
+func TestIs_ZeroValueGuard(t *testing.T) {
+	cases := []struct {
+		name string
+		a    error
+		b    error
+	}{
+		{"ValidationError", NewValidationError("a", "b", 0), &ValidationError{}},
+		{"DatabaseError_both_empty", NewDatabaseError("", "", nil), &DatabaseError{}},
+		{"DatabaseError_empty_op", NewDatabaseError("", "users", nil), NewDatabaseError("", "users", nil)},
+		{"DatabaseError_empty_table", NewDatabaseError("SELECT", "", nil), NewDatabaseError("SELECT", "", nil)},
+		{"NetworkError", NewNetworkError("", 404), &NetworkError{StatusCode: 404}},
+		{"NetworkTimeoutError", NewNetworkTimeoutError(""), &NetworkError{Timeout: true}},
+		{"BusinessLogicError", NewBusinessLogicError("", "d"), &BusinessLogicError{}},
+		{"ConfigError", NewConfigError("", "v", "r"), &ConfigError{}},
+		{"AuthError", NewAuthError("", "u", "r"), &AuthError{}},
+		{"RateLimitError", NewRateLimitError("", 1, 2, 3), &RateLimitError{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if errors.Is(tc.a, tc.b) {
+				t.Errorf("%s: zero/empty key must not match", tc.name)
+			}
+		})
+	}
+}

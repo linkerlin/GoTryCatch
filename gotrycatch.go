@@ -11,7 +11,7 @@ import (
 )
 
 // Version is the current version of the gotrycatch library.
-const Version = "2.4.0"
+const Version = "2.5.0"
 
 // Global debug mode flag (atomic: SetDebug may be called concurrently with Try/Catch).
 // The switch and the output writer are process-wide. Library callers should not toggle
@@ -270,11 +270,13 @@ func canonicalType(v interface{}) string {
 }
 
 // Try executes the given function and captures any panic that occurs.
-// fn must be non-nil; passing nil results in a captured nil-pointer runtime error
-// (use Run if nil functions should be treated as a no-op).
+// A nil fn is a no-op returning an empty TryBlock, consistent with Run(nil).
 // It returns a TryBlock that can be used with Catch and Finally methods.
 func Try(fn func()) *TryBlock {
 	tb := &TryBlock{}
+	if fn == nil {
+		return tb
+	}
 
 	func() {
 		defer func() {
@@ -479,10 +481,13 @@ func (tb *TryBlockWithResult[T]) CanonicalErrorType() string {
 }
 
 // TryWithResult executes the given function and captures both the return value and any panic.
-// fn must be non-nil; passing nil results in a captured nil-pointer runtime error
-// (use Run1 if nil functions should return the zero value).
+// A nil fn is a no-op returning an empty TryBlockWithResult (zero value, no error),
+// consistent with Run1(nil).
 func TryWithResult[T any](fn func() T) *TryBlockWithResult[T] {
 	tb := &TryBlockWithResult[T]{}
+	if fn == nil {
+		return tb
+	}
 
 	func() {
 		defer func() {
