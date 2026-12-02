@@ -6,46 +6,46 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/linkerlin/gotrycatch"
-	trycatcherrors "github.com/linkerlin/gotrycatch/errors"
+	"github.com/linkerlin/gotrycatch/v2"
+	"github.com/linkerlin/gotrycatch/v2/errtypes"
 )
 
 // ============= 模拟业务函数 =============
 func validateUser(name, email string, age int) {
-	gotrycatch.Assert(name != "", trycatcherrors.NewValidationError("name", "name cannot be empty", 1001))
+	gotrycatch.Assert(name != "", errtypes.NewValidationError("name", "name cannot be empty", 1001))
 
 	if age < 0 || age > 150 {
-		gotrycatch.Throw(trycatcherrors.NewValidationError("age", "age must be between 0 and 150", 1002))
+		gotrycatch.Throw(errtypes.NewValidationError("age", "age must be between 0 and 150", 1002))
 	}
 
 	if email == "invalid" {
-		gotrycatch.Throw(trycatcherrors.NewValidationError("email", "invalid email format", 1003))
+		gotrycatch.Throw(errtypes.NewValidationError("email", "invalid email format", 1003))
 	}
 }
 
 func accessDatabase(operation string) {
 	if operation == "delete_all" {
-		gotrycatch.Throw(trycatcherrors.NewDatabaseError("DELETE", "users", errors.New("permission denied")))
+		gotrycatch.Throw(errtypes.NewDatabaseError("DELETE", "users", errors.New("permission denied")))
 	}
 
 	if operation == "timeout" {
-		gotrycatch.Throw(trycatcherrors.NewDatabaseError("SELECT", "orders", errors.New("connection timeout")))
+		gotrycatch.Throw(errtypes.NewDatabaseError("SELECT", "orders", errors.New("connection timeout")))
 	}
 }
 
 func callExternalAPI(url string) {
 	if url == "http://timeout.com" {
-		gotrycatch.Throw(trycatcherrors.NewNetworkTimeoutError(url))
+		gotrycatch.Throw(errtypes.NewNetworkTimeoutError(url))
 	}
 
 	if url == "http://notfound.com" {
-		gotrycatch.Throw(trycatcherrors.NewNetworkError(url, 404))
+		gotrycatch.Throw(errtypes.NewNetworkError(url, 404))
 	}
 }
 
 func processOrder(orderType string) {
 	if orderType == "refund" {
-		gotrycatch.Throw(trycatcherrors.NewBusinessLogicError("refund_policy", "refunds not allowed after 30 days"))
+		gotrycatch.Throw(errtypes.NewBusinessLogicError("refund_policy", "refunds not allowed after 30 days"))
 	}
 }
 
@@ -58,20 +58,20 @@ func parseNumber(s string) int {
 
 func loadConfig(key string) string {
 	if key == "invalid_key" {
-		gotrycatch.Throw(trycatcherrors.NewConfigError(key, "", "key not found in config"))
+		gotrycatch.Throw(errtypes.NewConfigError(key, "", "key not found in config"))
 	}
 	return "config_value"
 }
 
 func authenticate(user, password string) {
 	if password != "secret" {
-		gotrycatch.Throw(trycatcherrors.NewAuthError("login", user, "invalid password"))
+		gotrycatch.Throw(errtypes.NewAuthError("login", user, "invalid password"))
 	}
 }
 
 func checkRateLimit(resource string, current int) {
 	if current > 100 {
-		gotrycatch.Throw(trycatcherrors.NewRateLimitError(resource, 100, current, 60))
+		gotrycatch.Throw(errtypes.NewRateLimitError(resource, 100, current, 60))
 	}
 }
 
@@ -89,7 +89,7 @@ func demo1_BasicUsage() {
 		fmt.Printf("✓ 检测到错误: %s\n", tb.GetErrorType())
 	}
 
-	tb = gotrycatch.Catch[trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+	tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
 		fmt.Printf("✓ Caught ValidationError: %s\n", err.Message)
 		fmt.Printf("  Field: %s, Code: %d\n", err.Field, err.Code)
 		// 新增：显示调用位置
@@ -109,7 +109,7 @@ func demo2_ErrorInfo() {
 		validateUser("", "test@example.com", 25)
 	})
 
-	tb = gotrycatch.Catch[trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+	tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
 		fmt.Printf("✓ 错误详情:\n")
 		fmt.Printf("  类型: %T\n", err)
 		fmt.Printf("  字段: %s\n", err.Field)
@@ -133,7 +133,7 @@ func demo3_StructuredOutput() {
 		accessDatabase("delete_all")
 	})
 
-	tb = gotrycatch.Catch[trycatcherrors.DatabaseError](tb, func(err trycatcherrors.DatabaseError) {
+	tb = gotrycatch.Catch[errtypes.DatabaseError](tb, func(err errtypes.DatabaseError) {
 		// 使用 ToMap 获取结构化数据
 		m := err.ToMap()
 		fmt.Printf("✓ ToMap 输出:\n")
@@ -195,7 +195,7 @@ func demo5_NewErrorTypes() {
 	tb := gotrycatch.Try(func() {
 		loadConfig("invalid_key")
 	})
-	tb = gotrycatch.Catch[trycatcherrors.ConfigError](tb, func(err trycatcherrors.ConfigError) {
+	tb = gotrycatch.Catch[errtypes.ConfigError](tb, func(err errtypes.ConfigError) {
 		fmt.Printf("✓ ConfigError: key=%s, reason=%s\n", err.Key, err.Reason)
 	})
 	tb.Finally(func() {})
@@ -205,7 +205,7 @@ func demo5_NewErrorTypes() {
 	tb = gotrycatch.Try(func() {
 		authenticate("admin", "wrong_password")
 	})
-	tb = gotrycatch.Catch[trycatcherrors.AuthError](tb, func(err trycatcherrors.AuthError) {
+	tb = gotrycatch.Catch[errtypes.AuthError](tb, func(err errtypes.AuthError) {
 		fmt.Printf("✓ AuthError: operation=%s, user=%s, reason=%s\n", err.Operation, err.User, err.Reason)
 	})
 	tb.Finally(func() {})
@@ -215,7 +215,7 @@ func demo5_NewErrorTypes() {
 	tb = gotrycatch.Try(func() {
 		checkRateLimit("/api/data", 150)
 	})
-	tb = gotrycatch.Catch[trycatcherrors.RateLimitError](tb, func(err trycatcherrors.RateLimitError) {
+	tb = gotrycatch.Catch[errtypes.RateLimitError](tb, func(err errtypes.RateLimitError) {
 		fmt.Printf("✓ RateLimitError: resource=%s, limit=%d, current=%d, retryAfter=%ds\n",
 			err.Resource, err.Limit, err.Current, err.RetryAfter)
 	})
@@ -237,7 +237,7 @@ func demo6_DebugMode() {
 		fmt.Printf("不会执行，类型不匹配\n")
 	})
 
-	tb = gotrycatch.Catch[trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+	tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
 		fmt.Printf("✓ 捕获到 ValidationError\n")
 	})
 
@@ -256,10 +256,10 @@ func demo7_AssertHelpers() {
 	fmt.Println("\n--- Assert ---")
 	tb := gotrycatch.Try(func() {
 		value := ""
-		gotrycatch.Assert(value != "", trycatcherrors.NewValidationError("value", "cannot be empty", 2001))
+		gotrycatch.Assert(value != "", errtypes.NewValidationError("value", "cannot be empty", 2001))
 		fmt.Println("这行不会执行")
 	})
-	tb = gotrycatch.Catch[trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+	tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
 		fmt.Printf("✓ Assert 触发错误: %s\n", err.Message)
 	})
 	tb.Finally(func() {})
@@ -301,21 +301,21 @@ func demo9_ErrorChain() {
 	fmt.Println("\n=== Demo 9: 错误链支持 ===")
 
 	cause := errors.New("underlying connection error")
-	dbErr := trycatcherrors.NewDatabaseError("SELECT", "users", cause)
+	dbErr := errtypes.NewDatabaseError("SELECT", "users", cause)
+	wrapped := fmt.Errorf("service failed: %w", dbErr)
 
 	fmt.Printf("DatabaseError: %s\n", dbErr.Error())
 	fmt.Printf("Unwrap: %v\n", dbErr.Unwrap())
 
-	// 使用 errors.Is 检查
-	if dbErr.Unwrap() == cause {
-		fmt.Println("✓ Unwrap 返回了原始错误")
+	// 使用 errors.Is 穿透包装链检查底层 cause
+	if errors.Is(wrapped, cause) {
+		fmt.Println("✓ errors.Is 穿透包装链命中了原始错误")
 	}
 
-	// 使用 errors.As 提取
-	var extracted trycatcherrors.DatabaseError
-	if err, ok := interface{}(dbErr).(trycatcherrors.DatabaseError); ok {
-		extracted = err
-		fmt.Printf("✓ 提取的 Operation: %s, Table: %s\n", extracted.Operation, extracted.Table)
+	// 使用 errors.As 提取类型化错误
+	var extracted errtypes.DatabaseError
+	if errors.As(wrapped, &extracted) {
+		fmt.Printf("✓ errors.As 提取的 Operation: %s, Table: %s\n", extracted.Operation, extracted.Table)
 	}
 }
 
@@ -326,40 +326,40 @@ func demo10_RealWorldExample() {
 		tb := gotrycatch.Try(func() {
 			// 步骤1：验证用户输入
 			if userID == "" {
-				gotrycatch.Throw(trycatcherrors.NewValidationError("userID", "user ID is required", 2001))
+				gotrycatch.Throw(errtypes.NewValidationError("userID", "user ID is required", 2001))
 			}
 
 			// 步骤2：访问数据库
 			if userID == "blocked_user" {
-				gotrycatch.Throw(trycatcherrors.NewDatabaseError("SELECT", "users", errors.New("user account blocked")))
+				gotrycatch.Throw(errtypes.NewDatabaseError("SELECT", "users", errors.New("user account blocked")))
 			}
 
 			// 步骤3：调用外部支付API
 			if orderData == "payment_failed" {
-				gotrycatch.Throw(trycatcherrors.NewNetworkError("https://payment.api.com", 402))
+				gotrycatch.Throw(errtypes.NewNetworkError("https://payment.api.com", 402))
 			}
 
 			// 步骤4：业务逻辑检查
 			if orderData == "insufficient_stock" {
-				gotrycatch.Throw(trycatcherrors.NewBusinessLogicError("inventory_check", "requested quantity exceeds available stock"))
+				gotrycatch.Throw(errtypes.NewBusinessLogicError("inventory_check", "requested quantity exceeds available stock"))
 			}
 
 			fmt.Printf("  ✓ Order processed successfully for user: %s\n", userID)
 		})
 
-		tb = gotrycatch.Catch[trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+		tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
 			fmt.Printf("  ❌ Input validation failed: %s (code: %d)\n", err.Message, err.Code)
 		})
 
-		tb = gotrycatch.Catch[trycatcherrors.DatabaseError](tb, func(err trycatcherrors.DatabaseError) {
+		tb = gotrycatch.Catch[errtypes.DatabaseError](tb, func(err errtypes.DatabaseError) {
 			fmt.Printf("  ❌ Database operation failed: %s on %s\n", err.Operation, err.Table)
 		})
 
-		tb = gotrycatch.Catch[trycatcherrors.NetworkError](tb, func(err trycatcherrors.NetworkError) {
+		tb = gotrycatch.Catch[errtypes.NetworkError](tb, func(err errtypes.NetworkError) {
 			fmt.Printf("  ❌ External service error: %d from %s\n", err.StatusCode, err.URL)
 		})
 
-		tb = gotrycatch.Catch[trycatcherrors.BusinessLogicError](tb, func(err trycatcherrors.BusinessLogicError) {
+		tb = gotrycatch.Catch[errtypes.BusinessLogicError](tb, func(err errtypes.BusinessLogicError) {
 			fmt.Printf("  ❌ Business rule violation: %s\n", err.Details)
 		})
 
@@ -397,9 +397,9 @@ func demo11_v2RunAPI() {
 
 	// 1. 基本形态：if err != nil
 	err := gotrycatch.Run(func() {
-		gotrycatch.Throw(trycatcherrors.NewValidationError("age", "must be positive", 1004))
+		gotrycatch.Throw(errtypes.NewValidationError("age", "must be positive", 1004))
 	},
-		gotrycatch.OnAs(func(e trycatcherrors.ValidationError) {
+		gotrycatch.OnAs(func(e errtypes.ValidationError) {
 			fmt.Printf("✓ OnAs 捕获 ValidationError: field=%s code=%d\n", e.Field, e.Code)
 		}),
 	)
@@ -407,9 +407,9 @@ func demo11_v2RunAPI() {
 
 	// 2. 包装错误穿透：fmt.Errorf %w 包装后仍能命中
 	err = gotrycatch.Run(func() {
-		gotrycatch.Throw(fmt.Errorf("save user failed: %w", trycatcherrors.NewDatabaseError("INSERT", "users", errors.New("conn refused"))))
+		gotrycatch.Throw(fmt.Errorf("save user failed: %w", errtypes.NewDatabaseError("INSERT", "users", errors.New("conn refused"))))
 	},
-		gotrycatch.OnAs(func(e trycatcherrors.DatabaseError) {
+		gotrycatch.OnAs(func(e errtypes.DatabaseError) {
 			fmt.Printf("✓ OnAs 穿透 %%w 包装命中 DatabaseError: %s on %s\n", e.Operation, e.Table)
 		}),
 	)
@@ -422,7 +422,7 @@ func demo11_v2RunAPI() {
 	// 4. Run1 带返回值 + Cleanup 兜底清理
 	var closed bool
 	value, err := gotrycatch.Run1(func() int {
-		gotrycatch.Throw(trycatcherrors.NewRateLimitError("/api", 100, 120, 30))
+		gotrycatch.Throw(errtypes.NewRateLimitError("/api", 100, 120, 30))
 		return 0
 	},
 		gotrycatch.Cleanup(func() { closed = true }),
@@ -430,7 +430,7 @@ func demo11_v2RunAPI() {
 	fmt.Printf("  Run1 结果: value=%d err=%v cleanup执行=%v\n", value, err != nil, closed)
 
 	// 5. Err() 桥接：TryBlock → error
-	tb := gotrycatch.Try(func() { gotrycatch.Throw(trycatcherrors.NewConfigError("k", "v", "bad")) })
+	tb := gotrycatch.Try(func() { gotrycatch.Throw(errtypes.NewConfigError("k", "v", "bad")) })
 	if err := tb.Err(); err != nil {
 		fmt.Printf("  Err() 桥接: %v\n", err)
 	}
@@ -445,17 +445,36 @@ func demo11_v2RunAPI() {
 	fmt.Printf("  OnIs 处理后 err == nil: %v\n", err == nil)
 
 	err = gotrycatch.Run(func() {
-		gotrycatch.Throw(trycatcherrors.NewDatabaseError("SELECT", "users", errors.New("down")))
+		gotrycatch.Throw(errtypes.NewDatabaseError("SELECT", "users", errors.New("down")))
 	},
-		gotrycatch.MapAs(func(e trycatcherrors.DatabaseError) error {
+		gotrycatch.MapAs(func(e errtypes.DatabaseError) error {
 			return fmt.Errorf("query %s: %w", e.Table, e)
 		}),
 	)
 	fmt.Printf("  MapAs 翻译后: %v\n", err)
+
+	err = gotrycatch.Run(func() { gotrycatch.Throw(fmt.Errorf("open: %w", missing)) },
+		gotrycatch.MapIs(missing, func(error) error {
+			return errors.New("resource unavailable")
+		}),
+	)
+	fmt.Printf("  MapIs 翻译后: %v\n", err)
+
+	// 7. Must 桥接 + WithCause / json.Marshal 集成
+	parseCfg := func() (int, error) {
+		return 0, errtypes.NewConfigError("port", "abc", "not a number").WithCause(errors.New("strconv invalid"))
+	}
+	v, err := gotrycatch.Run1(func() int {
+		return gotrycatch.Must(parseCfg())
+	})
+	fmt.Printf("  Run1+Must 结果: v=%d err=%v\n", v, err != nil)
+	if cfgJSON, jerr := json.Marshal(err); jerr == nil {
+		fmt.Printf("  json.Marshal(err) 含 type 与 cause: %v\n", len(cfgJSON) > 0)
+	}
 }
 
 func main() {
-	fmt.Println("GoTryCatch v2.2 - 增强版异常处理库 Demo")
+	fmt.Println("GoTryCatch v2.4 - 增强版异常处理库 Demo")
 	fmt.Println("=========================================")
 
 	demo1_BasicUsage()
@@ -472,7 +491,7 @@ func main() {
 
 	fmt.Println("\n🎉 所有Demo执行完成！")
 	fmt.Println("\n功能摘要:")
-	fmt.Println("  v2 惯用法: Run/Run1, On/OnAs/OnIs/Map/MapAs/Any/Cleanup, CatchAs, Err(), PanicError, HandlerPanic")
+	fmt.Println("  v2 惯用法: Run/Run1, On/OnAs/OnIs/Map/MapAs/MapIs/Any/Cleanup, Must/MustMsg, CatchAs, Err(), Result(), PanicError, HandlerPanic, NearMissError")
 	fmt.Println("  1. TryBlock 状态查询: GetError(), HasError(), IsHandled(), String(), GetErrorType(), CanonicalErrorType()")
 	fmt.Println("  2. 调试模式: SetDebug(true), IsDebug()")
 	fmt.Println("  3. 错误信息增强: Stack, File, Line, Function, Timestamp")

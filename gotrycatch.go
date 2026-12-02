@@ -1,25 +1,3 @@
-// Package gotrycatch provides a generic try-catch exception handling mechanism for Go.
-//
-// The recommended entry point is Run. Unhandled panics come back as an error:
-//
-//	err := gotrycatch.Run(func() {
-//		panic("something went wrong")
-//	},
-//		gotrycatch.On(func(e string) {
-//			fmt.Printf("caught: %s\n", e)
-//		}),
-//		gotrycatch.OnAs(func(e errtypes.DatabaseError) {
-//			// errors.As match; errtypes constructors return values, so use the value type
-//		}),
-//		gotrycatch.Cleanup(func() {
-//			fmt.Println("cleanup")
-//		}),
-//	)
-//	if err != nil {
-//		log.Fatal(err)
-//	}
-//
-// The classic Try/Catch/Finally chain remains supported. See Try.
 package gotrycatch
 
 import (
@@ -33,7 +11,7 @@ import (
 )
 
 // Version is the current version of the gotrycatch library.
-const Version = "2.2.0"
+const Version = "2.4.0"
 
 // Global debug mode flag (atomic: SetDebug may be called concurrently with Try/Catch).
 // The switch and the output writer are process-wide. Library callers should not toggle
@@ -99,19 +77,44 @@ type blockCore struct {
 //	  1 callers, 2 dispatchClauses, 3 Run defer, 4 runtime.gopanic, 5 panic site
 //	cleanupCallersSkip, from the per-cleanup defer inside runCleanups:
 //	  1 callers, 2 that defer, 3 runtime.gopanic, 4 the cleanup function
+//	handlerPanicCallersSkip, from Run's outer defer when a clause handler panics:
+//	  1 callers, 2 outer defer, 3 runtime.gopanic, 4 handler panic site
 const (
-	tryCallersSkip     = 4
-	runCallersSkip     = 5
-	cleanupCallersSkip = 4
+	tryCallersSkip          = 4
+	runCallersSkip          = 5
+	cleanupCallersSkip      = 4
+	handlerPanicCallersSkip = 4
 )
 
 // callers captures the calling stack as program counters, for lazy
-// formatting by PanicError.Stack. skip follows runtime.Callers: 0 is Callers itself.
+// formatting by PanicError.Stack and HandlerPanic.Stack.
+// skip follows runtime.Callers: 0 is Callers itself.
 func callers(skip int) []uintptr {
-	const maxDepth = 32
-	pcs := make([]uintptr, maxDepth)
-	n := runtime.Callers(skip, pcs)
-	return pcs[:n]
+	var buf [32]uintptr
+	n := runtime.Callers(skip, buf[:])
+	if n == 0 {
+		return nil
+	}
+	pcs := make([]uintptr, n)
+	copy(pcs, buf[:n])
+	return pcs
+}
+
+// formatStack formats program counters into "file:line function" frames.
+func formatStack(pcs []uintptr) []string {
+	if len(pcs) == 0 {
+		return nil
+	}
+	var stack []string
+	frames := runtime.CallersFrames(pcs)
+	for {
+		f, more := frames.Next()
+		stack = append(stack, fmt.Sprintf("%s:%d %s", f.File, f.Line, f.Function))
+		if !more {
+			break
+		}
+	}
+	return stack
 }
 
 // asError bridges the captured panic value to the error world:
@@ -125,14 +128,13 @@ func (c *blockCore) asError() error {
 }
 
 // dispatch is the shared heart of the Catch family: when an unhandled error is
-// present and matches type T, it runs the handler, marks the error handled and
-// returns the handler's result. The handler's return value is only used by
-// CatchWithReturn; other callers wrap their handler to return nil.
+// present and matches type T, it runs the handler, marks the error handled, and
+// reports whether it matched.
 // If the handler itself panics, the panic propagates and the error stays
 // unhandled (same as the pre-1.4 behavior).
-func dispatch[T any](label string, c *blockCore, handler func(T) interface{}) (result interface{}, matched bool) {
+func dispatch[T any](label string, c *blockCore, handler func(T)) bool {
 	if c == nil || c.err == nil || c.handled {
-		return nil, false
+		return false
 	}
 	err, ok := c.err.(T)
 	if !ok {
@@ -140,14 +142,14 @@ func dispatch[T any](label string, c *blockCore, handler func(T) interface{}) (r
 			var zero T
 			debugLog("%s: type %T does not match target type %T", label, c.err, zero)
 		}
-		return nil, false
+		return false
 	}
 	if debugMode.Load() {
 		debugLog("%s: type %T matched, calling handler", label, c.err)
 	}
-	result = handler(err)
+	handler(err)
 	c.handled = true
-	return result, true
+	return true
 }
 
 // catchAny dispatches an unhandled error to a type-agnostic handler (CatchAny family).
@@ -155,7 +157,9 @@ func (c *blockCore) catchAny(label string, handler func(interface{})) {
 	if c == nil || c.err == nil || c.handled {
 		return
 	}
-	debugLog("%s: handling error of type %T", label, c.err)
+	if debugMode.Load() {
+		debugLog("%s: handling error of type %T", label, c.err)
+	}
 	handler(c.err)
 	c.handled = true
 }
@@ -163,7 +167,9 @@ func (c *blockCore) catchAny(label string, handler func(interface{})) {
 // rethrow panics with the unhandled error, if any (Finally family).
 func (c *blockCore) rethrow(label string) {
 	if c != nil && c.err != nil && !c.handled {
-		debugLog("%s: re-throwing unhandled error of type %T: %v", label, c.err, c.err)
+		if debugMode.Load() {
+			debugLog("%s: re-throwing unhandled error of type %T: %v", label, c.err, c.err)
+		}
 		panic(c.err)
 	}
 }
@@ -215,7 +221,7 @@ func (tb *TryBlock) String() string {
 	return fmt.Sprintf("TryBlock{err: %T(%v), handled: %v}", tb.err, tb.err, tb.handled)
 }
 
-// GetErrorType returns the type name of the captured error (e.g., "errors.ValidationError").
+// GetErrorType returns the type name of the captured error (e.g., "errtypes.ValidationError").
 // Returns an empty string if the TryBlock is nil or no error was captured.
 // Useful for Agent-based error type determination.
 func (tb *TryBlock) GetErrorType() string {
@@ -226,6 +232,8 @@ func (tb *TryBlock) GetErrorType() string {
 }
 
 // Err returns the captured panic as an error, or nil if none occurred.
+// Note: Err returns the captured error regardless of whether Catch marked it
+// handled; use Run when you only want unhandled errors returned.
 // Error panics are returned as-is (zero overhead, wrapping preserved);
 // non-error panics are wrapped in *PanicError. This is the bridge that lets
 // a TryBlock flow through idiomatic `if err != nil` code and errors.Is/errors.As.
@@ -262,6 +270,8 @@ func canonicalType(v interface{}) string {
 }
 
 // Try executes the given function and captures any panic that occurs.
+// fn must be non-nil; passing nil results in a captured nil-pointer runtime error
+// (use Run if nil functions should be treated as a no-op).
 // It returns a TryBlock that can be used with Catch and Finally methods.
 func Try(fn func()) *TryBlock {
 	tb := &TryBlock{}
@@ -270,8 +280,12 @@ func Try(fn func()) *TryBlock {
 		defer func() {
 			if r := recover(); r != nil {
 				tb.err = r
-				tb.pcs = callers(tryCallersSkip)
-				debugLog("Try: captured panic of type %T: %v", r, r)
+				if _, isErr := r.(error); !isErr {
+					tb.pcs = callers(tryCallersSkip)
+				}
+				if debugMode.Load() {
+					debugLog("Try: captured panic of type %T: %v", r, r)
+				}
 			}
 		}()
 
@@ -298,10 +312,7 @@ func Catch[T any](tb *TryBlock, handler func(T)) *TryBlock {
 		return tb
 	}
 
-	dispatch("Catch", &tb.blockCore, func(err T) interface{} {
-		handler(err)
-		return nil
-	})
+	dispatch("Catch", &tb.blockCore, handler)
 	return tb
 }
 
@@ -362,6 +373,27 @@ func AssertNoError(err error, msg string) {
 	}
 }
 
+// Must returns v when err is nil, otherwise panics with err via Throw.
+// It bridges standard (T, error) calls cleanly into Run / Run1 blocks.
+func Must[T any](v T, err error) T {
+	if err != nil {
+		Throw(err)
+	}
+	return v
+}
+
+// MustMsg returns v when err is nil, otherwise panics with fmt.Errorf("%s: %w", msg, err)
+// (or err directly when msg is empty).
+func MustMsg[T any](v T, err error, msg string) T {
+	if err != nil {
+		if msg == "" {
+			Throw(err)
+		}
+		Throw(fmt.Errorf("%s: %w", msg, err))
+	}
+	return v
+}
+
 // ============================================
 // TryWithResult - Try with return value support
 // ============================================
@@ -417,7 +449,7 @@ func (tb *TryBlockWithResult[T]) String() string {
 	return fmt.Sprintf("TryBlockWithResult{result: %v, err: %T(%v), handled: %v}", tb.result, tb.err, tb.err, tb.handled)
 }
 
-// GetErrorType returns the type name of the captured error (e.g., "errors.ValidationError").
+// GetErrorType returns the type name of the captured error (e.g., "errtypes.ValidationError").
 // Returns an empty string if the TryBlockWithResult is nil or no error was captured.
 func (tb *TryBlockWithResult[T]) GetErrorType() string {
 	if tb == nil || tb.err == nil {
@@ -427,6 +459,8 @@ func (tb *TryBlockWithResult[T]) GetErrorType() string {
 }
 
 // Err returns the captured panic as an error, or nil if none occurred.
+// Note: Err returns the captured error even if CatchWithResult handled it;
+// use Result() or Run1 when handled errors should yield a nil error.
 // Error panics are returned as-is; non-error panics are wrapped in *PanicError.
 func (tb *TryBlockWithResult[T]) Err() error {
 	if tb == nil {
@@ -445,6 +479,8 @@ func (tb *TryBlockWithResult[T]) CanonicalErrorType() string {
 }
 
 // TryWithResult executes the given function and captures both the return value and any panic.
+// fn must be non-nil; passing nil results in a captured nil-pointer runtime error
+// (use Run1 if nil functions should return the zero value).
 func TryWithResult[T any](fn func() T) *TryBlockWithResult[T] {
 	tb := &TryBlockWithResult[T]{}
 
@@ -452,8 +488,12 @@ func TryWithResult[T any](fn func() T) *TryBlockWithResult[T] {
 		defer func() {
 			if r := recover(); r != nil {
 				tb.err = r
-				tb.pcs = callers(tryCallersSkip)
-				debugLog("TryWithResult: captured panic of type %T: %v", r, r)
+				if _, isErr := r.(error); !isErr {
+					tb.pcs = callers(tryCallersSkip)
+				}
+				if debugMode.Load() {
+					debugLog("TryWithResult: captured panic of type %T: %v", r, r)
+				}
 			}
 		}()
 
@@ -476,10 +516,7 @@ func CatchWithResult[T any, E any](tb *TryBlockWithResult[T], handler func(E)) *
 		return tb
 	}
 
-	dispatch("CatchWithResult", &tb.blockCore, func(err E) interface{} {
-		handler(err)
-		return nil
-	})
+	dispatch("CatchWithResult", &tb.blockCore, handler)
 	return tb
 }
 

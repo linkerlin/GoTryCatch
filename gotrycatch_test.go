@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	trycatcherrors "github.com/linkerlin/gotrycatch/errors"
+	trycatcherrors "github.com/linkerlin/gotrycatch/v2/errtypes"
 )
 
 // assertBaseFields 校验所有错误类型共有的 BaseError 字段（File/Line/Timestamp/Stack）与 ToMap 的 type 键。
@@ -1663,8 +1663,8 @@ func TestVersion_Exists(t *testing.T) {
 	if Version == "" {
 		t.Error("Version should not be empty")
 	}
-	if Version != "2.2.0" {
-		t.Errorf("Version = %s, want 2.2.0", Version)
+	if Version != "2.4.0" {
+		t.Errorf("Version = %s, want 2.4.0", Version)
 	}
 }
 
@@ -1808,4 +1808,105 @@ func TestSetDebugOutput_Concurrent(t *testing.T) {
 		_ = Try(func() { panic(i) })
 	}
 	<-done
+}
+
+func TestTry_NilFn_And_ErrorPanicSkipsStack(t *testing.T) {
+	// Try(nil) / TryWithResult(nil) capture nil-pointer runtime error as panic
+	tb := Try(nil)
+	if !tb.HasError() {
+		t.Error("Expected Try(nil) to capture nil-pointer panic")
+	}
+	tbr := TryWithResult[int](nil)
+	if !tbr.HasError() {
+		t.Error("Expected TryWithResult(nil) to capture nil-pointer panic")
+	}
+
+	// Error panics skip redundant stack capture since Err() passes them through as-is
+	err := errors.New("plain error")
+	tbErr := Try(func() { panic(err) })
+	if len(tbErr.pcs) != 0 {
+		t.Errorf("Expected empty pcs for error panic, got len=%d", len(tbErr.pcs))
+	}
+	if tbErr.Err() != err {
+		t.Errorf("Err() = %v, want %v", tbErr.Err(), err)
+	}
+}
+
+func TestDebugMode_CatchAnyRethrowAndCatchAsWithResult(t *testing.T) {
+	prev := IsDebug()
+	defer SetDebug(prev)
+	defer SetDebugOutput(nil)
+
+	var buf bytes.Buffer
+	SetDebugOutput(&buf)
+	SetDebug(true)
+
+	// CatchAny debug log
+	tb := Try(func() { panic("x") }).CatchAny(func(interface{}) {})
+	if !tb.IsHandled() || !strings.Contains(buf.String(), "CatchAny: handling error") {
+		t.Fatalf("expected CatchAny debug log, got %q", buf.String())
+	}
+
+	// Finally rethrow debug log
+	buf.Reset()
+	func() {
+		defer func() { _ = recover() }()
+		Try(func() { panic("unhandled") }).Finally(func() {})
+	}()
+	if !strings.Contains(buf.String(), "re-throwing unhandled error") {
+		t.Fatalf("expected Finally rethrow debug log, got %q", buf.String())
+	}
+
+	// CatchAsWithResult mismatch debug log
+	buf.Reset()
+	tbr := TryWithResult(func() int { panic("plain") })
+	tbr = CatchAsWithResult(tbr, func(trycatcherrors.DatabaseError) {})
+	if tbr.IsHandled() || !strings.Contains(buf.String(), "CatchAsWithResult: no") {
+		t.Fatalf("expected CatchAsWithResult mismatch debug log, got %q", buf.String())
+	}
+}
+
+func TestMust_And_MustMsg(t *testing.T) {
+	if got := Must(42, nil); got != 42 {
+		t.Fatalf("Must(42, nil) = %d", got)
+	}
+	if got := MustMsg("ok", nil, "op"); got != "ok" {
+		t.Fatalf("MustMsg(ok, nil) = %q", got)
+	}
+
+	sentinel := errors.New("boom")
+	v, err := Run1(func() int {
+		return Must(0, sentinel)
+	})
+	if v != 0 || !errors.Is(err, sentinel) {
+		t.Fatalf("Run1 Must = (%d, %v)", v, err)
+	}
+
+	// MustMsg with non-empty message wraps via %w
+	err = Run(func() {
+		_ = MustMsg(0, sentinel, "read item")
+	})
+	if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), "read item: boom") {
+		t.Fatalf("Run MustMsg = %v", err)
+	}
+
+	// MustMsg with empty message passes err directly without ": " prefix
+	err = Run(func() {
+		_ = MustMsg(0, sentinel, "")
+	})
+	if err != sentinel {
+		t.Fatalf("MustMsg with empty msg = %v, want sentinel directly", err)
+	}
+
+	// Integration with Run1 + OnAs penetration
+	dbErr := trycatcherrors.NewDatabaseError("SELECT", "users", sentinel)
+	var caughtTable string
+	_, err = Run1(func() int {
+		return MustMsg(0, dbErr, "load profile")
+	},
+		OnAs(func(e trycatcherrors.DatabaseError) { caughtTable = e.Table }),
+	)
+	if err != nil || caughtTable != "users" {
+		t.Fatalf("caughtTable = %q, err = %v", caughtTable, err)
+	}
 }

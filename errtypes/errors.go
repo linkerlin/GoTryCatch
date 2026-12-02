@@ -17,6 +17,7 @@ package errtypes
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"runtime"
 	"time"
@@ -25,38 +26,6 @@ import (
 // ============================================
 // Base error infrastructure
 // ============================================
-
-// captureCaller captures the caller's file, line, and function name.
-func captureCaller(skip int) (file string, line int, function string) {
-	pc, file, line, ok := runtime.Caller(skip + 1)
-	if !ok {
-		return "unknown", 0, "unknown"
-	}
-	fn := runtime.FuncForPC(pc)
-	if fn == nil {
-		return file, line, "unknown"
-	}
-	return file, line, fn.Name()
-}
-
-// captureStack captures the call stack starting from the specified skip depth,
-// formatted as "file:line function" strings.
-func captureStack(skip int) []string {
-	const maxDepth = 32
-	var pcs [maxDepth]uintptr
-	n := runtime.Callers(skip+2, pcs[:])
-
-	var stack []string
-	frames := runtime.CallersFrames(pcs[:n])
-	for {
-		frame, more := frames.Next()
-		stack = append(stack, fmt.Sprintf("%s:%d %s", frame.File, frame.Line, frame.Function))
-		if !more {
-			break
-		}
-	}
-	return stack
-}
 
 // BaseError carries the location and stack information shared by all error
 // types in this package. Embed it in your own error types to get File/Line/
@@ -69,16 +38,55 @@ type BaseError struct {
 	Stack     []string  `json:"stack"`     // Call stack trace
 }
 
-// newBase captures the caller context. skip follows runtime.Caller semantics:
-// newBase(1) attributes the error to the caller of the constructor that calls newBase.
+// newBase captures the caller context in a single stack walk.
+// skip follows runtime.Caller semantics: newBase(1) attributes the error to
+// the caller of the constructor that calls newBase.
+//
+//go:noinline
 func newBase(skip int) BaseError {
-	file, line, fn := captureCaller(skip + 1)
+	const maxDepth = 32
+	var pcs [maxDepth]uintptr
+	n := runtime.Callers(skip+2, pcs[:])
+	if n == 0 {
+		return BaseError{
+			File:      "unknown",
+			Line:      0,
+			Function:  "unknown",
+			Timestamp: time.Now(),
+		}
+	}
+
+	file := "unknown"
+	line := 0
+	fn := "unknown"
+	stack := make([]string, 0, n)
+
+	frames := runtime.CallersFrames(pcs[:n])
+	first := true
+	for {
+		frame, more := frames.Next()
+		frameFn := frame.Function
+		if frameFn == "" {
+			frameFn = "unknown"
+		}
+		if first {
+			file = frame.File
+			line = frame.Line
+			fn = frameFn
+			first = false
+		}
+		stack = append(stack, fmt.Sprintf("%s:%d %s", frame.File, frame.Line, frameFn))
+		if !more {
+			break
+		}
+	}
+
 	return BaseError{
 		File:      file,
 		Line:      line,
 		Function:  fn,
 		Timestamp: time.Now(),
-		Stack:     captureStack(skip + 1),
+		Stack:     stack,
 	}
 }
 
@@ -115,6 +123,25 @@ func (e BaseError) BaseMap() map[string]interface{} {
 		"timestamp": e.Timestamp.Format(time.RFC3339),
 		"stack":     e.Stack,
 	}
+}
+
+func (e BaseError) logValue(errType string, cause error, extra ...slog.Attr) slog.Value {
+	attrs := make([]slog.Attr, 0, 7+len(extra))
+	attrs = append(attrs, slog.String("type", errType))
+	attrs = append(attrs, extra...)
+	if cause != nil {
+		attrs = append(attrs, slog.String("cause", cause.Error()))
+	}
+	attrs = append(attrs,
+		slog.String("file", e.File),
+		slog.Int("line", e.Line),
+		slog.String("function", e.Function),
+		slog.Time("timestamp", e.Timestamp),
+	)
+	if len(e.Stack) > 0 {
+		attrs = append(attrs, slog.Any("stack", e.Stack))
+	}
+	return slog.GroupValue(attrs...)
 }
 
 // matchIs compares target as T or *T using eq. A nil pointer does not match.
@@ -181,6 +208,21 @@ func (e ValidationError) ToJSON() ([]byte, error) {
 	return json.Marshal(e.ToMap())
 }
 
+// MarshalJSON implements json.Marshaler so encoding/json produces the same
+// structured output as ToJSON.
+func (e ValidationError) MarshalJSON() ([]byte, error) {
+	return e.ToJSON()
+}
+
+// LogValue implements slog.LogValuer for structured zero-dependency logging.
+func (e ValidationError) LogValue() slog.Value {
+	return e.logValue("ValidationError", nil,
+		slog.String("field", e.Field),
+		slog.String("message", e.Message),
+		slog.Int("code", e.Code),
+	)
+}
+
 // NewValidationError creates a new ValidationError with automatic stack capture.
 func NewValidationError(field, message string, code int) ValidationError {
 	return ValidationError{
@@ -244,6 +286,20 @@ func (e DatabaseError) ToJSON() ([]byte, error) {
 	return json.Marshal(e.ToMap())
 }
 
+// MarshalJSON implements json.Marshaler so encoding/json emits the string cause
+// and type metadata rather than an empty struct for Cause.
+func (e DatabaseError) MarshalJSON() ([]byte, error) {
+	return e.ToJSON()
+}
+
+// LogValue implements slog.LogValuer for structured zero-dependency logging.
+func (e DatabaseError) LogValue() slog.Value {
+	return e.logValue("DatabaseError", e.Cause,
+		slog.String("operation", e.Operation),
+		slog.String("table", e.Table),
+	)
+}
+
 // NewDatabaseError creates a new DatabaseError with automatic stack capture.
 func NewDatabaseError(operation, table string, cause error) DatabaseError {
 	return DatabaseError{
@@ -269,13 +325,32 @@ type NetworkError struct {
 	URL        string `json:"url"`        // Requested URL
 	StatusCode int    `json:"statusCode"` // HTTP status code (if applicable)
 	Timeout    bool   `json:"timeout"`    // Whether caused by timeout
+	Cause      error  `json:"-"`          // Optional underlying cause (e.g. net.OpError)
 }
 
 func (e NetworkError) Error() string {
 	if e.Timeout {
+		if e.Cause != nil {
+			return fmt.Sprintf("network timeout when accessing %s: %v (at %s:%d)", e.URL, e.Cause, e.File, e.Line)
+		}
 		return fmt.Sprintf("network timeout when accessing %s (at %s:%d)", e.URL, e.File, e.Line)
 	}
+	if e.Cause != nil {
+		return fmt.Sprintf("network error %d when accessing %s: %v (at %s:%d)", e.StatusCode, e.URL, e.Cause, e.File, e.Line)
+	}
 	return fmt.Sprintf("network error %d when accessing %s (at %s:%d)", e.StatusCode, e.URL, e.File, e.Line)
+}
+
+// Unwrap returns the optional underlying cause error attached via WithCause.
+func (e NetworkError) Unwrap() error {
+	return e.Cause
+}
+
+// WithCause returns a copy of e with Cause set so errors.Is and errors.As
+// can traverse underlying transport errors.
+func (e NetworkError) WithCause(cause error) NetworkError {
+	e.Cause = cause
+	return e
 }
 
 // Is reports whether target is a NetworkError, or a pointer to one, with the
@@ -293,12 +368,30 @@ func (e NetworkError) ToMap() map[string]interface{} {
 	m["url"] = e.URL
 	m["statusCode"] = e.StatusCode
 	m["timeout"] = e.Timeout
+	if e.Cause != nil {
+		m["cause"] = e.Cause.Error()
+	}
 	return m
 }
 
 // ToJSON returns JSON-formatted error information.
 func (e NetworkError) ToJSON() ([]byte, error) {
 	return json.Marshal(e.ToMap())
+}
+
+// MarshalJSON implements json.Marshaler so encoding/json produces the same
+// structured output as ToJSON.
+func (e NetworkError) MarshalJSON() ([]byte, error) {
+	return e.ToJSON()
+}
+
+// LogValue implements slog.LogValuer for structured zero-dependency logging.
+func (e NetworkError) LogValue() slog.Value {
+	return e.logValue("NetworkError", e.Cause,
+		slog.String("url", e.URL),
+		slog.Int("statusCode", e.StatusCode),
+		slog.Bool("timeout", e.Timeout),
+	)
 }
 
 // NewNetworkError creates a new NetworkError with a status code and automatic stack capture.
@@ -360,6 +453,20 @@ func (e BusinessLogicError) ToJSON() ([]byte, error) {
 	return json.Marshal(e.ToMap())
 }
 
+// MarshalJSON implements json.Marshaler so encoding/json produces the same
+// structured output as ToJSON.
+func (e BusinessLogicError) MarshalJSON() ([]byte, error) {
+	return e.ToJSON()
+}
+
+// LogValue implements slog.LogValuer for structured zero-dependency logging.
+func (e BusinessLogicError) LogValue() slog.Value {
+	return e.logValue("BusinessLogicError", nil,
+		slog.String("rule", e.Rule),
+		slog.String("details", e.Details),
+	)
+}
+
 // NewBusinessLogicError creates a new BusinessLogicError with automatic stack capture.
 func NewBusinessLogicError(rule, details string) BusinessLogicError {
 	return BusinessLogicError{
@@ -374,20 +481,39 @@ func NewBusinessLogicError(rule, details string) BusinessLogicError {
 // ============================================
 
 // ConfigError represents an error that occurs during configuration loading or parsing.
+// Security note: Value is included in Error(), ToMap(), ToJSON(), and slog output.
+// Redact secrets (passwords, tokens, API keys) before passing them to NewConfigError.
 // Fields:
 //   - Key: the configuration key name
-//   - Value: the configuration value
+//   - Value: the configuration value (redact sensitive values)
 //   - Reason: the error reason
+//   - Cause: optional underlying error (attached via WithCause)
 //   - BaseError: File, Line, Function, Timestamp, Stack
 type ConfigError struct {
 	BaseError
 	Key    string `json:"key"`    // Configuration key name
-	Value  string `json:"value"`  // Configuration value
+	Value  string `json:"value"`  // Configuration value (redact sensitive secrets)
 	Reason string `json:"reason"` // Error reason
+	Cause  error  `json:"-"`      // Optional underlying cause
 }
 
 func (e ConfigError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("config error on key '%s': %s: %v (value: %q, at %s:%d)", e.Key, e.Reason, e.Cause, e.Value, e.File, e.Line)
+	}
 	return fmt.Sprintf("config error on key '%s': %s (value: %q, at %s:%d)", e.Key, e.Reason, e.Value, e.File, e.Line)
+}
+
+// Unwrap returns the optional underlying cause error attached via WithCause.
+func (e ConfigError) Unwrap() error {
+	return e.Cause
+}
+
+// WithCause returns a copy of e with Cause set so errors.Is and errors.As
+// can traverse underlying parsing or I/O errors.
+func (e ConfigError) WithCause(cause error) ConfigError {
+	e.Cause = cause
+	return e
 }
 
 // Is reports whether target is a ConfigError, or a pointer to one, with the
@@ -405,6 +531,9 @@ func (e ConfigError) ToMap() map[string]interface{} {
 	m["key"] = e.Key
 	m["value"] = e.Value
 	m["reason"] = e.Reason
+	if e.Cause != nil {
+		m["cause"] = e.Cause.Error()
+	}
 	return m
 }
 
@@ -413,7 +542,23 @@ func (e ConfigError) ToJSON() ([]byte, error) {
 	return json.Marshal(e.ToMap())
 }
 
+// MarshalJSON implements json.Marshaler so encoding/json produces the same
+// structured output as ToJSON.
+func (e ConfigError) MarshalJSON() ([]byte, error) {
+	return e.ToJSON()
+}
+
+// LogValue implements slog.LogValuer for structured zero-dependency logging.
+func (e ConfigError) LogValue() slog.Value {
+	return e.logValue("ConfigError", e.Cause,
+		slog.String("key", e.Key),
+		slog.String("value", e.Value),
+		slog.String("reason", e.Reason),
+	)
+}
+
 // NewConfigError creates a new ConfigError with automatic stack capture.
+// Pass a redacted placeholder (e.g. "***") for value when key holds credentials or tokens.
 func NewConfigError(key, value, reason string) ConfigError {
 	return ConfigError{
 		BaseError: newBase(1),
@@ -432,16 +577,33 @@ func NewConfigError(key, value, reason string) ConfigError {
 //   - Operation: the auth operation type (login, token_verify, permission_check)
 //   - User: the user identifier
 //   - Reason: the error reason
+//   - Cause: optional underlying error (attached via WithCause)
 //   - BaseError: File, Line, Function, Timestamp, Stack
 type AuthError struct {
 	BaseError
 	Operation string `json:"operation"` // Auth operation type (login, token_verify, permission_check)
 	User      string `json:"user"`      // User identifier
 	Reason    string `json:"reason"`    // Error reason
+	Cause     error  `json:"-"`         // Optional underlying cause
 }
 
 func (e AuthError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("auth error during %s for user '%s': %s: %v (at %s:%d)", e.Operation, e.User, e.Reason, e.Cause, e.File, e.Line)
+	}
 	return fmt.Sprintf("auth error during %s for user '%s': %s (at %s:%d)", e.Operation, e.User, e.Reason, e.File, e.Line)
+}
+
+// Unwrap returns the optional underlying cause error attached via WithCause.
+func (e AuthError) Unwrap() error {
+	return e.Cause
+}
+
+// WithCause returns a copy of e with Cause set so errors.Is and errors.As
+// can traverse underlying token or verification errors.
+func (e AuthError) WithCause(cause error) AuthError {
+	e.Cause = cause
+	return e
 }
 
 // Is reports whether target is an AuthError, or a pointer to one, with the
@@ -459,12 +621,30 @@ func (e AuthError) ToMap() map[string]interface{} {
 	m["operation"] = e.Operation
 	m["user"] = e.User
 	m["reason"] = e.Reason
+	if e.Cause != nil {
+		m["cause"] = e.Cause.Error()
+	}
 	return m
 }
 
 // ToJSON returns JSON-formatted error information.
 func (e AuthError) ToJSON() ([]byte, error) {
 	return json.Marshal(e.ToMap())
+}
+
+// MarshalJSON implements json.Marshaler so encoding/json produces the same
+// structured output as ToJSON.
+func (e AuthError) MarshalJSON() ([]byte, error) {
+	return e.ToJSON()
+}
+
+// LogValue implements slog.LogValuer for structured zero-dependency logging.
+func (e AuthError) LogValue() slog.Value {
+	return e.logValue("AuthError", e.Cause,
+		slog.String("operation", e.Operation),
+		slog.String("user", e.User),
+		slog.String("reason", e.Reason),
+	)
 }
 
 // NewAuthError creates a new AuthError with automatic stack capture.
@@ -522,6 +702,22 @@ func (e RateLimitError) ToMap() map[string]interface{} {
 // ToJSON returns JSON-formatted error information.
 func (e RateLimitError) ToJSON() ([]byte, error) {
 	return json.Marshal(e.ToMap())
+}
+
+// MarshalJSON implements json.Marshaler so encoding/json produces the same
+// structured output as ToJSON.
+func (e RateLimitError) MarshalJSON() ([]byte, error) {
+	return e.ToJSON()
+}
+
+// LogValue implements slog.LogValuer for structured zero-dependency logging.
+func (e RateLimitError) LogValue() slog.Value {
+	return e.logValue("RateLimitError", nil,
+		slog.String("resource", e.Resource),
+		slog.Int("limit", e.Limit),
+		slog.Int("current", e.Current),
+		slog.Int("retryAfter", e.RetryAfter),
+	)
 }
 
 // NewRateLimitError creates a new RateLimitError with automatic stack capture.

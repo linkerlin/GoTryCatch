@@ -1,6 +1,26 @@
 # GoTryCatch 改进计划
 
-> v1.4 到 v2.0 的方案已落地。v2.1 / v2.2 的细则在本地《演进方案.md》（已加入 .gitignore）。本文件保留勾选记录。
+> v1.4 到 v2.0 的方案已落地。v2.1 – v2.4 的演进评估在本地《演进方案.md》（已加入 .gitignore）。本文件保留勾选记录。
+
+## 第十一阶段：v2.4 标准库互操作与开发者体验增强 ✅
+
+- [x] `errtypes.newBase` 合并 `captureCaller` 与 `captureStack` 为单次 `runtime.Callers` + `CallersFrames`（`BenchmarkNewValidationError` 3284→2298ns）
+- [x] 7 种内置错误实现 `MarshalJSON()`（委托 `ToJSON()`），消除直接 `json.Marshal(dbErr)` 产生 `"cause":{}` 陷阱
+- [x] 7 种内置错误实现 `slog.LogValuer`（`LogValue()`），零依赖接入 Go 1.21+ `log/slog`
+- [x] `NetworkError`/`ConfigError`/`AuthError` 新增 `Cause`、`Unwrap()` 与 `.WithCause(err)`；补强 `ConfigError.Value` 脱敏警示
+- [x] 主包新增泛型桥接 `Must[T]` / `MustMsg[T]`；`errors/` 兼容别名包增加 `Deprecated` 标注
+- [x] `Version` → `2.4.0`；同步更新文档、Skill、`example_test.go` 与 `cmd/demo`
+
+## 第十阶段：v2.3 SIV 合规、性能止血、语义补洞与文档纠偏 ✅
+
+- [x] `go.mod` 升级至 `github.com/linkerlin/gotrycatch/v2`，同步全仓 import；`Version` → `2.3.0`
+- [x] 性能止血：`error` 型 panic 跳过冗余 `callers()`；全量补齐 `debugMode.Load()` 守卫；`callers()` 栈上定长缓冲精确拷贝；`nearMissHint` 空子句早退
+- [x] 内部清理：简化 `dispatch` 返回值、删除 `asMatch` 死分支、合并双重包注释至 `doc.go`、补清 `Err()`/`Try(nil)` godoc
+- [x] `NearMissError` 穿透 `%w` 与 `errors.Join` 错误树（`walkErrorTypes` + 指针环保护），精确比对 `reflect.Type` 并支持多级指针深度提示
+- [x] 新增 `MapIs` 子句，补齐 `On`/`Map`、`OnAs`/`MapAs`、`OnIs`/`MapIs` 对称矩阵
+- [x] `HandlerPanic` 新增 `Stack() []string`，`Error()` 在 `Cleanup != nil` 时展示清理失败信息
+- [x] 新增 `example_test.go`、`fuzz_test.go`、`errtypes/fuzz_test.go` 及补充单测/基准；重写 `SKILL.md`，修复 `README.md`/`USAGE.md`/`教程.md`/`cmd/demo`
+- [x] 升级 CI 门禁（跨平台矩阵、`gofmt`、覆盖率 `>= 98%`、Fuzz 冒烟、Demo 冒烟、固定 `golangci-lint` 与 `.golangci.yml`）
 
 ## 第九阶段：v2.2 handler panic 保留原始值 ✅
 

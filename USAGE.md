@@ -8,8 +8,8 @@ package main
 import (
     "fmt"
 
-    "github.com/linkerlin/gotrycatch"
-    "github.com/linkerlin/gotrycatch/errtypes"
+    "github.com/linkerlin/gotrycatch/v2"
+    "github.com/linkerlin/gotrycatch/v2/errtypes"
 )
 
 func main() {
@@ -60,6 +60,41 @@ if err != nil {
 }
 ```
 
+## 哨兵与错误翻译：OnIs / Map / MapAs / MapIs
+
+```go
+err := gotrycatch.Run(func() { open(path) },
+    // OnIs 只消费匹配的目标哨兵，不吞其他 error
+    gotrycatch.OnIs(os.ErrNotExist, func(error) { useDefault() }),
+    // MapIs 把命中的哨兵翻译为返回的 error
+    gotrycatch.MapIs(os.ErrPermission, func(err error) error {
+        return fmt.Errorf("access denied: %w", err)
+    }),
+    // MapAs 穿透 %w 包装链并翻译返回值（返回 nil 表示已处理）
+    gotrycatch.MapAs(func(e errtypes.DatabaseError) error {
+        return fmt.Errorf("query %s: %w", e.Table, e)
+    }),
+    // Map 按精确类型翻译返回值
+    gotrycatch.Map(func(msg string) error {
+        return fmt.Errorf("unexpected string panic: %s", msg)
+    }),
+)
+```
+
+## 排障：NearMissError 与 HandlerPanic
+
+- **值/指针近失配（`NearMissError`）**：`OnAs` / `MapAs` 穿透 `%w` 与 `errors.Join` 检查，当同类型仅差指针层数且最终未被处理时，`Run` 返回 `*gotrycatch.NearMissError`（`Unwrap()` 仍是原错误）。
+- **handler 二次 panic（`HandlerPanic`）**：处理函数自身 panic 时，所有 `Cleanup` 仍照常执行，随后向外传播 `*gotrycatch.HandlerPanic`，携带 `Value`、`Original`、`Cleanup` 与 `Stack()`。
+
+```go
+defer func() {
+    if hp, ok := recover().(*gotrycatch.HandlerPanic); ok {
+        fmt.Println("handler panicked:", hp.Value, "while handling:", hp.Original)
+        fmt.Println("stack:", hp.Stack())
+    }
+}()
+```
+
 ## 经典链式 API（v1 兼容）
 
 ```go
@@ -76,7 +111,7 @@ tb = gotrycatch.CatchAs[errtypes.DatabaseError](tb, func(err errtypes.DatabaseEr
     // errors.As 语义：穿透 %w 包装
 })
 
-tb = gotrycatch.CatchAny(tb, func(v interface{}) {
+tb = tb.CatchAny(func(v interface{}) {
     fmt.Println("Unexpected:", v)
 })
 
@@ -112,7 +147,7 @@ tb.OnSuccess(func(result int) {
     fmt.Println("Result:", result)
 })
 
-// 错误时取默认值
+// 错误时取默认值（丢弃未处理 panic）
 result := gotrycatch.TryWithResult(func() int {
     panic("boom")
 }).OrElse(0)
@@ -120,6 +155,11 @@ result := gotrycatch.TryWithResult(func() int {
 result2 := gotrycatch.TryWithResult(func() int {
     panic("boom")
 }).OrElseGet(func() int { return computeDefault() })
+
+// 需要保留未处理错误时使用 Result()
+v, err := gotrycatch.TryWithResult(func() int {
+    panic("boom")
+}).Result()
 ```
 
 ## 多种异常类型处理
@@ -138,7 +178,7 @@ tb = gotrycatch.Catch[errtypes.DatabaseError](tb, func(err errtypes.DatabaseErro
     fmt.Printf("Database: %s on %s\n", err.Operation, err.Table)
 })
 
-tb = gotrycatch.CatchAny(tb, func(v interface{}) {
+tb = tb.CatchAny(func(v interface{}) {
     fmt.Printf("Unexpected: %v\n", v)
 })
 ```
@@ -160,24 +200,37 @@ tb.String()                  // 友好字符串
 ## 调试模式
 
 ```go
-gotrycatch.SetDebug(true)  // 开启后输出类型匹配日志
-gotrycatch.IsDebug()       // 查询状态
+gotrycatch.SetDebug(true)            // 开启后输出类型匹配与近失配日志（进程级）
+gotrycatch.SetDebugOutput(os.Stderr) // 自定义调试日志输出；nil 恢复 stderr
+gotrycatch.IsDebug()                 // 查询状态
 ```
 
-## 结构化错误输出
+## 结构化错误输出（ToMap / ToJSON / MarshalJSON / slog）
 
 ```go
 err := errtypes.NewDatabaseError("SELECT", "users", cause)
-m, _ := err.ToMap()    // map[string]interface{}
-j, _ := err.ToJSON()   // {"type":"DatabaseError",...}
-err.Stack              // []string - 调用堆栈（含 File/Line/Function/Timestamp）
+m := err.ToMap()             // map[string]interface{}
+j, _ := err.ToJSON()         // {"type":"DatabaseError",...}
+j2, _ := json.Marshal(err)   // MarshalJSON 与 ToJSON 输出一致，cause 为字符串而非 {}
+slog.Error("db failed", "err", err) // 实现 slog.LogValuer，零依赖结构化输出
+_ = m
+_ = j
+_ = j2
+_ = err.Stack                // []string - 调用堆栈（含 File/Line/Function/Timestamp）
 ```
 
-## 断言辅助函数
+> 安全提示：`ConfigError` 的 `Value` 字段会进入 `Error()`、`ToJSON()` 与 `slog` 日志；遇到密码/密钥/Token 时请先脱敏（如传入 `"***"`）。`NetworkError`、`ConfigError`、`AuthError` 支持 `.WithCause(err)` 附加底层错误并用 `errors.Is`/`errors.As` 穿透。
+
+## 断言与泛型桥接
 
 ```go
 gotrycatch.Assert(condition, err)            // false 时抛出 err
 gotrycatch.AssertNoError(err, "operation")   // err 非 nil 时抛出包装错误
+
+// 泛型 Must / MustMsg：将标准 (T, error) 调用直接引入 Run / Run1
+v, err := gotrycatch.Run1(func() int {
+    return gotrycatch.Must(strconv.Atoi(raw))
+})
 ```
 
 ## 内置错误类型（errtypes 包）
@@ -192,9 +245,8 @@ gotrycatch.AssertNoError(err, "operation")   // err 非 nil 时抛出包装错�
 | `AuthError` | `NewAuthError(operation, user, reason)` |
 | `RateLimitError` | `NewRateLimitError(resource, limit, current, retryAfter)` |
 
-> v2 起包名改为 `errtypes`（避免与标准库 `errors` 冲突）。旧的
-> `github.com/linkerlin/gotrycatch/errors` 路径仍是纯别名层，可继续编译，
-> 但新代码请使用 `errtypes`。
+> v2 起包名改为 `errtypes`（避免与标准库 `errors` 冲突），模块路径自 v2.3 起使用 `github.com/linkerlin/gotrycatch/v2`。旧的
+> `errors` 兼容子包仍是纯别名层，可继续编译，但新代码请使用 `errtypes`。
 
 ## 自定义错误类型
 
@@ -224,7 +276,7 @@ func NewPaymentError(orderID string) PaymentError {
 
 `errtypes.NewBase()` 自动捕获调用方位置与堆栈（指向 `NewPaymentError` 的调用行）。`ToMap` 从 `BaseMap()` 取公共键：`file`、`line`、`function`、`timestamp`、`stack`。`stack` 与 `file` 是绝对路径，写入日志前自行裁剪。
 
-`errors.Is` 的匹配键：`ValidationError` 比非零 `Code`（`Code == 0` 永不匹配，也不比较 Field）；`DatabaseError` 比 `Operation` + `Table`；`NetworkError` 比 `URL` + `Timeout` + `StatusCode`（同一 URL 的 404 与 500 不是同一个错误）；`BusinessLogicError` 比 `Rule`；`ConfigError` 比 `Key`；`AuthError` 比 `Operation`；`RateLimitError` 比 `Resource`。值目标和指针目标都可以。旧导入路径 `github.com/linkerlin/gotrycatch/errors` 上的 `NewBase` 与 `BaseMap` 可用，归因与直接调用 `errtypes` 一致。
+`errors.Is` 的匹配键：`ValidationError` 比非零 `Code`（`Code == 0` 永不匹配，也不比较 Field）；`DatabaseError` 比 `Operation` + `Table`；`NetworkError` 比 `URL` + `Timeout` + `StatusCode`（同一 URL 的 404 与 500 不是同一个错误）；`BusinessLogicError` 比 `Rule`；`ConfigError` 比 `Key`；`AuthError` 比 `Operation`；`RateLimitError` 比 `Resource`。值目标和指针目标都可以。兼容子包 `errors` 上的 `NewBase` 与 `BaseMap` 可用，归因与直接调用 `errtypes` 一致。
 
 ## 运行示例
 

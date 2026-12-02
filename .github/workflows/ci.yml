@@ -7,21 +7,76 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         go: ['1.21.x', '1.25.x']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go }}
+
+      - name: Check formatting
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
       - name: Test (race)
-        run: go test -race ./...
+        run: go test -race -timeout 60s ./...
+
+      - name: Coverage gate (>= 98% for main & errtypes)
+        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.25.x'
+        shell: bash
+        run: |
+          out=$(go test -cover . ./errtypes)
+          echo "$out"
+          for pkg in "github.com/linkerlin/gotrycatch/v2" "github.com/linkerlin/gotrycatch/v2/errtypes"; do
+            cov=$(printf '%s\n' "$out" | awk -v p="$pkg" '$2==p { gsub(/%/,"",$5); print $5 }')
+            if [ -z "$cov" ]; then
+              echo "Missing coverage line for $pkg"
+              exit 1
+            fi
+            echo "$pkg coverage: ${cov}%"
+            awk -v c="$cov" 'BEGIN { if (c+0 < 98.0) { exit 1 } }'
+          done
+
       - name: Vet
         run: go vet ./...
+
+      - name: Demo smoke
+        shell: bash
+        run: go run ./cmd/demo > /dev/null
+
       - name: Benchmarks (smoke)
         run: go test -run '^$' -bench . -benchtime 1x ./...
+
+      - name: Fuzz (smoke)
+        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.25.x'
+        run: |
+          go test -fuzz=FuzzNearMissError -fuzztime=5s .
+          go test -fuzz=FuzzErrorToJSON -fuzztime=5s ./errtypes
+
+      - name: Version & README badge consistency
+        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.25.x'
+        shell: bash
+        run: |
+          ver=$(sed -n 's/^const Version = "\(.*\)"/\1/p' gotrycatch.go)
+          if [ -z "$ver" ]; then
+            echo "Version constant not found"
+            exit 1
+          fi
+          if ! grep -q "version-${ver}-blue.svg" README.md; then
+            echo "README badge does not match Version=${ver}"
+            exit 1
+          fi
 
   lint:
     runs-on: ubuntu-latest
@@ -30,6 +85,6 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25.x'
-      - uses: golangci/golangci-lint-action@v6
+      - uses: golangci/golangci-lint-action@v7
         with:
-          version: latest
+          version: v2.1.6

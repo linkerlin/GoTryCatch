@@ -2,6 +2,7 @@ package gotrycatch
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -107,6 +108,85 @@ func BenchmarkRun1_NoPanic(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if _, err := Run1(func() int { return 42 }); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+// v2.3：Try + error 型 panic + Catch 命中（零额外抓栈）
+func BenchmarkTry_WithErrorPanicAndCatch(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		tb := Try(func() { panic(benchErr) })
+		tb = Catch[error](tb, func(err error) {})
+		_ = tb
+	}
+}
+
+// v2.3：Run + 内联构造子句（模拟真实业务写法）
+func BenchmarkRun_InlineClauses_NoPanic(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if err := Run(benchWork,
+			On(func(e string) {}),
+			OnAs(func(e error) {}),
+			Cleanup(func() {}),
+		); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// v2.3：Run + error 型 panic 命中 On（pointer-backed error，无 string 装箱）
+func BenchmarkRun_WithErrorPanicAndOn(b *testing.B) {
+	clause := On(func(e error) {})
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if err := Run(func() { panic(benchErr) }, clause); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// v2.3：Run + error 型未处理 panic → error（跳过 PanicError 抓栈）
+func BenchmarkRun_WithErrorPanic_Unhandled(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if err := Run(func() { panic(benchErr) }); err == nil {
+			b.Fatal("expected error")
+		}
+	}
+}
+
+// v2.3：Run + %w 包装错误 + OnAs / OnIs / MapAs 命中
+func BenchmarkRun_WithPanicAndOnAs(b *testing.B) {
+	wrapped := fmt.Errorf("wrap: %w", benchErr)
+	clause := OnAs(func(e error) {})
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if err := Run(func() { panic(wrapped) }, clause); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkRun_WithPanicAndOnIs(b *testing.B) {
+	wrapped := fmt.Errorf("wrap: %w", benchErr)
+	clause := OnIs(benchErr, func(error) {})
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if err := Run(func() { panic(wrapped) }, clause); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkRun_WithPanicAndMapAs(b *testing.B) {
+	wrapped := fmt.Errorf("wrap: %w", benchErr)
+	clause := MapAs(func(e error) error { return e })
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if err := Run(func() { panic(wrapped) }, clause); err == nil {
+			b.Fatal("expected mapped error")
 		}
 	}
 }

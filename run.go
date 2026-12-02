@@ -1,24 +1,10 @@
-// Run-style clause API — the idiomatic, hard-to-misuse surface of v2.
-//
-// Run executes fn, dispatches any panic to the declared clauses in order,
-// always runs Cleanup clauses (LIFO, each isolated), and returns unhandled
-// panics as an error, so results flow through ordinary `if err != nil` code:
-//
-//	err := gotrycatch.Run(func() { query(ctx) },
-//		gotrycatch.OnAs(func(e errtypes.DatabaseError) { retry(e) }),
-//		gotrycatch.On(func(e errtypes.RateLimitError) { wait(e.RetryAfter) }),
-//		gotrycatch.Cleanup(func() { conn.Close() }),
-//	)
-//	if err != nil {
-//		return fmt.Errorf("query users: %w", err)
-//	}
 package gotrycatch
 
 import (
 	"errors"
 	"fmt"
 	"reflect"
-	"runtime"
+	"strings"
 )
 
 // ============================================
@@ -56,18 +42,7 @@ func (e *PanicError) Unwrap() error {
 // stack starts at the panic site and includes everything up to the Run/Try
 // caller. It is rebuilt on every call and safe for concurrent use.
 func (e *PanicError) Stack() []string {
-	var stack []string
-	if e.pcs != nil {
-		frames := runtime.CallersFrames(e.pcs)
-		for {
-			f, more := frames.Next()
-			stack = append(stack, fmt.Sprintf("%s:%d %s", f.File, f.Line, f.Function))
-			if !more {
-				break
-			}
-		}
-	}
-	return stack
+	return formatStack(e.pcs)
 }
 
 // HandlerPanic is a panic raised inside a Run handler clause.
@@ -78,15 +53,28 @@ type HandlerPanic struct {
 	Value    interface{}
 	Original interface{}
 	Cleanup  error
+	pcs      []uintptr // call stack captured at handler panic recovery
 }
 
-// Error describes the handler panic and the original value it was handling.
+// Error describes the handler panic, the original value it was handling, and any
+// cleanup failure that occurred while unwinding.
 func (e *HandlerPanic) Error() string {
+	if e.Cleanup != nil {
+		return fmt.Sprintf("handler panic: %v (while handling %v; cleanup also failed: %v)", e.Value, e.Original, e.Cleanup)
+	}
 	return fmt.Sprintf("handler panic: %v (while handling %v)", e.Value, e.Original)
+}
+
+// Stack formats and returns the call stack captured when the handler panicked.
+// Returns nil when the HandlerPanic was constructed directly without a captured stack.
+func (e *HandlerPanic) Stack() []string {
+	return formatStack(e.pcs)
 }
 
 // Unwrap returns the original error when it implements error, the cleanup
 // error when only that is present, or errors.Join of both.
+// Value is intentionally excluded so errors.Is/As queries against business or
+// cleanup errors are not confused with a secondary failure inside a handler.
 func (e *HandlerPanic) Unwrap() error {
 	orig, _ := e.Original.(error)
 	switch {
@@ -136,10 +124,8 @@ func asMatch[E error](v interface{}) (E, bool) {
 		if errors.As(err, &target) {
 			return target, true
 		}
-		return target, false
 	}
-	e, ok := v.(E)
-	return e, ok
+	return target, false
 }
 
 // ============================================
@@ -147,42 +133,55 @@ func asMatch[E error](v interface{}) (E, bool) {
 // ============================================
 
 // Clause is a single handler declaration for Run. Build clauses with
-// On, OnAs, OnIs, Map, MapAs, Any and Cleanup; do not construct Clause directly.
+// On, OnAs, OnIs, Map, MapAs, MapIs, Any and Cleanup; do not construct Clause directly.
 type Clause struct {
 	match     func(interface{}) bool // nil means match anything (Any)
 	run       func(interface{})
 	translate func(interface{}) error // non-nil: handler return becomes Run's error
 	cleanup   bool                    // Cleanup clause: always runs, in LIFO order
-	hasType   bool
-	isPtr     bool
-	typeName  string
-	kind      string // On, OnAs, Map, MapAs — used in near-miss hints
+	elemType  reflect.Type            // dereferenced target type for typed clauses
+	ptrDepth  int                     // pointer indirection count on target type
+	kind      string                  // On, OnAs, Map, MapAs — used in near-miss hints
 }
 
-func clauseType[E any]() (name string, isPtr bool) {
-	t := reflect.TypeOf((*E)(nil)).Elem()
-	if t == nil {
-		return "", false
-	}
-	isPtr = t.Kind() == reflect.Ptr
-	for t.Kind() == reflect.Ptr {
+func stripPtr(t reflect.Type) (reflect.Type, int) {
+	depth := 0
+	for t != nil && t.Kind() == reflect.Ptr {
+		depth++
 		t = t.Elem()
 	}
-	if t.Name() != "" {
-		return t.Name(), isPtr
+	return t, depth
+}
+
+func clauseType[E any]() (reflect.Type, int) {
+	return stripPtr(reflect.TypeOf((*E)(nil)).Elem())
+}
+
+func shortTypeName(t reflect.Type) string {
+	if t == nil {
+		return "<nil>"
 	}
-	return t.String(), isPtr
+	if name := t.Name(); name != "" {
+		return name
+	}
+	return t.String()
+}
+
+func formatType(elem reflect.Type, depth int) string {
+	if depth <= 0 {
+		return shortTypeName(elem)
+	}
+	return strings.Repeat("*", depth) + shortTypeName(elem)
 }
 
 func typedClause[E any](kind string, match func(interface{}) bool, run func(interface{}), translate func(interface{}) error) Clause {
-	name, isPtr := clauseType[E]()
+	elem, depth := clauseType[E]()
 	return Clause{
 		match:     match,
 		run:       run,
 		translate: translate,
-		hasType:   true,
-		isPtr:     isPtr,
-		typeName:  name,
+		elemType:  elem,
+		ptrDepth:  depth,
 		kind:      kind,
 	}
 }
@@ -273,6 +272,23 @@ func MapAs[E error](handler func(E) error) Clause {
 	)
 }
 
+// MapIs matches when the panic value is an error and errors.Is(err, target)
+// is true (same as OnIs). A non-nil return from handler becomes Run's result;
+// a nil return means the panic was handled. A nil target or nil handler yields
+// an inert clause.
+func MapIs(target error, handler func(error) error) Clause {
+	if target == nil || handler == nil {
+		return Clause{}
+	}
+	return Clause{
+		match: func(v interface{}) bool {
+			err, ok := v.(error)
+			return ok && errors.Is(err, target)
+		},
+		translate: func(v interface{}) error { return handler(v.(error)) },
+	}
+}
+
 // Any matches any remaining unhandled panic. Place it last.
 // Any hides a value/pointer near miss: with SetDebug(true) that miss is logged.
 // A nil handler yields an inert clause.
@@ -335,9 +351,16 @@ func Run(fn func(), clauses ...Clause) (unhandled error) {
 	// already turned into unhandled.
 	defer func() {
 		handlerPanic := recover()
-		cerr := runCleanups(cleanups)
+		var hpcs []uintptr
 		if handlerPanic != nil {
-			panic(&HandlerPanic{Value: handlerPanic, Original: origin, Cleanup: cerr})
+			hpcs = callers(handlerPanicCallersSkip)
+		}
+		var cerr error
+		if len(cleanups) > 0 {
+			cerr = runCleanups(cleanups)
+		}
+		if handlerPanic != nil {
+			panic(&HandlerPanic{Value: handlerPanic, Original: origin, Cleanup: cerr, pcs: hpcs})
 		}
 		if cerr != nil {
 			if unhandled != nil {
@@ -350,7 +373,8 @@ func Run(fn func(), clauses ...Clause) (unhandled error) {
 
 	defer func() {
 		if r := recover(); r != nil {
-			unhandled = dispatchClauses(r, clauses, &origin)
+			origin = r
+			unhandled = dispatchClauses(r, clauses)
 		}
 	}()
 
@@ -379,12 +403,9 @@ func Run1[T any](fn func() T, clauses ...Clause) (T, error) {
 
 // dispatchClauses runs the first matching non-cleanup clause against r.
 // Returns nil when handled, the handler's error for a translate clause,
-// or the unhandled panic bridged via toError. A same-name pointer mismatch
+// or the unhandled panic bridged to error. A same-name pointer mismatch
 // that nothing handled is wrapped in *NearMissError.
-func dispatchClauses(r interface{}, clauses []Clause, origin *interface{}) error {
-	if origin != nil {
-		*origin = r
-	}
+func dispatchClauses(r interface{}, clauses []Clause) error {
 	for i, c := range clauses {
 		if c.cleanup || (c.run == nil && c.translate == nil) {
 			continue
@@ -406,7 +427,13 @@ func dispatchClauses(r interface{}, clauses []Clause, origin *interface{}) error
 		c.run(r)
 		return nil
 	}
-	return attachNearMiss(toError(r, callers(runCallersSkip)), r, clauses)
+	var err error
+	if e, ok := r.(error); ok {
+		err = e
+	} else {
+		err = &PanicError{Value: r, pcs: callers(runCallersSkip)}
+	}
+	return attachNearMiss(err, r, clauses)
 }
 
 func runCleanups(fns []func(interface{})) error {
@@ -416,7 +443,13 @@ func runCleanups(fns []func(interface{})) error {
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					joined = errors.Join(joined, toError(r, callers(cleanupCallersSkip)))
+					var cerr error
+					if e, ok := r.(error); ok {
+						cerr = e
+					} else {
+						cerr = &PanicError{Value: r, pcs: callers(cleanupCallersSkip)}
+					}
+					joined = errors.Join(joined, cerr)
 				}
 			}()
 			fn(nil)
@@ -434,24 +467,91 @@ func attachNearMiss(err error, v interface{}, clauses []Clause) error {
 }
 
 func nearMissHint(v interface{}, clauses []Clause) string {
-	gotName := canonicalType(v)
-	gotPtr := false
-	if t := reflect.TypeOf(v); t != nil {
-		gotPtr = t.Kind() == reflect.Ptr
+	if v == nil || len(clauses) == 0 {
+		return ""
 	}
+	topElem, topDepth := stripPtr(reflect.TypeOf(v))
+
 	for _, c := range clauses {
-		if !c.hasType || c.typeName == "" || c.typeName != gotName || c.isPtr == gotPtr {
+		if c.elemType == nil {
 			continue
 		}
-		mark := func(ptr bool) string {
-			if ptr {
-				return "*"
+		if c.kind == "On" || c.kind == "Map" {
+			if topElem == c.elemType && topDepth != c.ptrDepth {
+				return fmt.Sprintf("%s[%s] did not match %s", c.kind, formatType(c.elemType, c.ptrDepth), formatType(topElem, topDepth))
 			}
-			return ""
+			continue
 		}
-		return fmt.Sprintf("%s[%s%s] did not match %s%s", c.kind, mark(c.isPtr), c.typeName, mark(gotPtr), gotName)
+		// OnAs / MapAs: scan the full Unwrap tree (single %w chains and errors.Join).
+		var hint string
+		walkErrorTypes(v, func(t reflect.Type) bool {
+			elem, depth := stripPtr(t)
+			if elem == c.elemType && depth != c.ptrDepth {
+				hint = fmt.Sprintf("%s[%s] did not match %s", c.kind, formatType(c.elemType, c.ptrDepth), formatType(elem, depth))
+				return true
+			}
+			return false
+		})
+		if hint != "" {
+			return hint
+		}
 	}
 	return ""
+}
+
+// walkErrorTypes visits the dynamic type of v and any wrapped errors reachable
+// via Unwrap() error or Unwrap() []error. It bounds recursion depth and tracks
+// pointer addresses to stay safe against cyclic Unwrap implementations.
+func walkErrorTypes(v interface{}, visit func(reflect.Type) bool) {
+	const maxWalkDepth = 64
+	var visited map[uintptr]struct{}
+
+	var walk func(cur interface{}, depth int) bool
+	walk = func(cur interface{}, depth int) bool {
+		if cur == nil || depth >= maxWalkDepth {
+			return false
+		}
+		t := reflect.TypeOf(cur)
+		if t == nil {
+			return false
+		}
+		if t.Kind() == reflect.Ptr {
+			rv := reflect.ValueOf(cur)
+			if rv.IsNil() {
+				return visit(t)
+			}
+			ptr := rv.Pointer()
+			if visited == nil {
+				visited = make(map[uintptr]struct{}, 4)
+			}
+			if _, seen := visited[ptr]; seen {
+				return false
+			}
+			visited[ptr] = struct{}{}
+		}
+		if visit(t) {
+			return true
+		}
+		err, ok := cur.(error)
+		if !ok {
+			return false
+		}
+		switch u := err.(type) {
+		case interface{ Unwrap() error }:
+			if next := u.Unwrap(); next != nil {
+				return walk(next, depth+1)
+			}
+		case interface{ Unwrap() []error }:
+			for _, child := range u.Unwrap() {
+				if child != nil && walk(child, depth+1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	walk(v, 0)
 }
 
 // ============================================
@@ -475,10 +575,12 @@ func CatchAs[E error](tb *TryBlock, handler func(E)) *TryBlock {
 	}
 	if tb.err != nil && !tb.handled {
 		if e, ok := asMatch[E](tb.err); ok {
-			debugLog("CatchAs: matched %T via errors.As", e)
+			if debugMode.Load() {
+				debugLog("CatchAs: matched %T via errors.As", e)
+			}
 			handler(e)
 			tb.handled = true
-		} else {
+		} else if debugMode.Load() {
 			var zero E
 			debugLog("CatchAs: no %T in error chain of %T", zero, tb.err)
 		}
@@ -499,10 +601,12 @@ func CatchAsWithResult[T any, E error](tb *TryBlockWithResult[T], handler func(E
 	}
 	if tb.err != nil && !tb.handled {
 		if e, ok := asMatch[E](tb.err); ok {
-			debugLog("CatchAsWithResult: matched %T via errors.As", e)
+			if debugMode.Load() {
+				debugLog("CatchAsWithResult: matched %T via errors.As", e)
+			}
 			handler(e)
 			tb.handled = true
-		} else {
+		} else if debugMode.Load() {
 			var zero E
 			debugLog("CatchAsWithResult: no %T in error chain of %T", zero, tb.err)
 		}

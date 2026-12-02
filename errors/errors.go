@@ -1,4 +1,4 @@
-// Package errors is a compatibility alias for github.com/linkerlin/gotrycatch/errtypes.
+// Package errors is a compatibility alias for github.com/linkerlin/gotrycatch/v2/errtypes.
 //
 // The package was renamed to errtypes in v2.0 to avoid clashing with the
 // standard library's errors package. All types are exact aliases and all
@@ -7,9 +7,11 @@
 //
 // New error types will only be added to errtypes. Prefer importing errtypes
 // in new code.
+//
+// Deprecated: Use github.com/linkerlin/gotrycatch/v2/errtypes instead.
 package errors
 
-import "github.com/linkerlin/gotrycatch/errtypes"
+import "github.com/linkerlin/gotrycatch/v2/errtypes"
 
 // BaseError carries the location and stack information shared by all error types.
 type BaseError = errtypes.BaseError

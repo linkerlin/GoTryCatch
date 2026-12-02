@@ -1,8 +1,10 @@
 package errtypes
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -980,9 +982,170 @@ func TestIs_NilTarget(t *testing.T) {
 }
 
 func TestCaptureCaller_DefensiveBranches(t *testing.T) {
-	// 越界 skip：runtime.Caller 返回 ok=false → "unknown" 兜底
-	file, line, fn := captureCaller(100000)
-	if file != "unknown" || line != 0 || fn != "unknown" {
-		t.Errorf("Expected unknown/0/unknown for out-of-range skip, got %q:%d:%q", file, line, fn)
+	// 越界 skip：runtime.Callers 返回 0 帧 → "unknown" 兜底
+	b := newBase(100000)
+	if b.File != "unknown" || b.Line != 0 || b.Function != "unknown" || len(b.Stack) != 0 {
+		t.Errorf("Expected unknown/0/unknown/empty stack for out-of-range skip, got %q:%d:%q stack=%v", b.File, b.Line, b.Function, b.Stack)
+	}
+}
+
+// ============================================
+// v2.4: MarshalJSON, slog.LogValuer, WithCause
+// ============================================
+
+var (
+	_ json.Marshaler = ValidationError{}
+	_ json.Marshaler = DatabaseError{}
+	_ json.Marshaler = NetworkError{}
+	_ json.Marshaler = BusinessLogicError{}
+	_ json.Marshaler = ConfigError{}
+	_ json.Marshaler = AuthError{}
+	_ json.Marshaler = RateLimitError{}
+
+	_ slog.LogValuer = ValidationError{}
+	_ slog.LogValuer = DatabaseError{}
+	_ slog.LogValuer = NetworkError{}
+	_ slog.LogValuer = BusinessLogicError{}
+	_ slog.LogValuer = ConfigError{}
+	_ slog.LogValuer = AuthError{}
+	_ slog.LogValuer = RateLimitError{}
+)
+
+func TestMarshalJSON_MatchesToJSON(t *testing.T) {
+	cause := errors.New("dial tcp timeout")
+	all := []struct {
+		name  string
+		err   interface{ ToJSON() ([]byte, error) }
+		cause string
+	}{
+		{"ValidationError", NewValidationError("email", "bad", 1001), ""},
+		{"DatabaseError", NewDatabaseError("SELECT", "users", cause), cause.Error()},
+		{"NetworkError", NewNetworkError("https://api.example.com", 502).WithCause(cause), cause.Error()},
+		{"BusinessLogicError", NewBusinessLogicError("quota", "exceeded"), ""},
+		{"ConfigError", NewConfigError("port", "***", "invalid").WithCause(cause), cause.Error()},
+		{"AuthError", NewAuthError("login", "alice", "bad token").WithCause(cause), cause.Error()},
+		{"RateLimitError", NewRateLimitError("/v1", 10, 12, 30), ""},
+	}
+
+	for _, tc := range all {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := tc.err.ToJSON()
+			if err != nil {
+				t.Fatalf("ToJSON failed: %v", err)
+			}
+			got, err := json.Marshal(tc.err)
+			if err != nil {
+				t.Fatalf("json.Marshal failed: %v", err)
+			}
+			if string(got) != string(want) {
+				t.Fatalf("json.Marshal != ToJSON:\ngot:  %s\nwant: %s", got, want)
+			}
+			var parsed map[string]interface{}
+			if err := json.Unmarshal(got, &parsed); err != nil {
+				t.Fatalf("Unmarshal failed: %v", err)
+			}
+			if parsed["type"] != tc.name {
+				t.Errorf("type = %v, want %s", parsed["type"], tc.name)
+			}
+			if tc.cause != "" && parsed["cause"] != tc.cause {
+				t.Errorf("cause = %v, want %q", parsed["cause"], tc.cause)
+			}
+		})
+	}
+}
+
+func TestLogValue_SlogJSON(t *testing.T) {
+	cause := errors.New("root io error")
+	cases := []struct {
+		name     string
+		err      slog.LogValuer
+		hasCause bool
+		hasStack bool
+	}{
+		{"ValidationError", NewValidationError("field", "msg", 1), false, true},
+		{"DatabaseError", NewDatabaseError("INSERT", "orders", cause), true, true},
+		{"NetworkError", NewNetworkTimeoutError("https://x").WithCause(cause), true, true},
+		{"BusinessLogicError", NewBusinessLogicError("rule", "details"), false, true},
+		{"ConfigError", NewConfigError("key", "***", "bad").WithCause(cause), true, true},
+		{"AuthError", NewAuthError("verify", "u1", "expired").WithCause(cause), true, true},
+		{"RateLimitError", NewRateLimitError("api", 5, 6, 10), false, true},
+		{"ValidationError", ValidationError{Field: "f"}, false, false}, // empty stack branch
+	}
+
+	for _, tc := range cases {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+		logger.Error("operation failed", "err", tc.err)
+
+		var rec map[string]interface{}
+		if err := json.Unmarshal(buf.Bytes(), &rec); err != nil {
+			t.Fatalf("%s: invalid slog json %q: %v", tc.name, buf.String(), err)
+		}
+		errObj, ok := rec["err"].(map[string]interface{})
+		if !ok {
+			t.Fatalf("%s: missing err group in slog output: %v", tc.name, rec)
+		}
+		if errObj["type"] != tc.name {
+			t.Errorf("%s: err.type = %v", tc.name, errObj["type"])
+		}
+		if tc.hasCause && errObj["cause"] != cause.Error() {
+			t.Errorf("%s: err.cause = %v, want %q", tc.name, errObj["cause"], cause.Error())
+		}
+		if !tc.hasCause {
+			if _, exists := errObj["cause"]; exists {
+				t.Errorf("%s: unexpected cause field", tc.name)
+			}
+		}
+		if tc.hasStack {
+			if _, exists := errObj["stack"]; !exists {
+				t.Errorf("%s: expected stack field", tc.name)
+			}
+		} else if _, exists := errObj["stack"]; exists {
+			t.Errorf("%s: empty stack should be omitted", tc.name)
+		}
+	}
+}
+
+func TestWithCause_UnwrapAndError(t *testing.T) {
+	sentinel := errors.New("underlying cause")
+
+	// NetworkError HTTP + Timeout with cause
+	neBase := NewNetworkError("https://svc", 503)
+	ne := neBase.WithCause(sentinel)
+	if neBase.Unwrap() != nil {
+		t.Fatal("WithCause must not mutate original value")
+	}
+	if !errors.Is(ne, sentinel) || ne.Unwrap() != sentinel {
+		t.Fatalf("NetworkError Unwrap failed: %v", ne.Unwrap())
+	}
+	if !strings.Contains(ne.Error(), "503") || !strings.Contains(ne.Error(), sentinel.Error()) {
+		t.Fatalf("NetworkError.Error() = %q", ne.Error())
+	}
+	if ne.ToMap()["cause"] != sentinel.Error() {
+		t.Fatalf("NetworkError.ToMap cause = %v", ne.ToMap()["cause"])
+	}
+	neTimeout := NewNetworkTimeoutError("https://svc").WithCause(sentinel)
+	if !strings.Contains(neTimeout.Error(), "timeout") || !strings.Contains(neTimeout.Error(), sentinel.Error()) {
+		t.Fatalf("NetworkTimeoutError.Error() = %q", neTimeout.Error())
+	}
+
+	// ConfigError with cause
+	ceBase := NewConfigError("db.dsn", "***", "parse failed")
+	ce := ceBase.WithCause(sentinel)
+	if ceBase.Unwrap() != nil || !errors.Is(ce, sentinel) {
+		t.Fatal("ConfigError WithCause failed")
+	}
+	if !strings.Contains(ce.Error(), sentinel.Error()) || ce.ToMap()["cause"] != sentinel.Error() {
+		t.Fatalf("ConfigError text/map = %q / %v", ce.Error(), ce.ToMap())
+	}
+
+	// AuthError with cause
+	aeBase := NewAuthError("token_verify", "bob", "bad sig")
+	ae := aeBase.WithCause(sentinel)
+	if aeBase.Unwrap() != nil || !errors.Is(ae, sentinel) {
+		t.Fatal("AuthError WithCause failed")
+	}
+	if !strings.Contains(ae.Error(), sentinel.Error()) || ae.ToMap()["cause"] != sentinel.Error() {
+		t.Fatalf("AuthError text/map = %q / %v", ae.Error(), ae.ToMap())
 	}
 }

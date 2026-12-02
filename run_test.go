@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 
-	trycatcherrors "github.com/linkerlin/gotrycatch/errors"
+	trycatcherrors "github.com/linkerlin/gotrycatch/v2/errtypes"
 )
 
 // ============================================
@@ -1022,7 +1023,7 @@ func TestHandlerPanic_ErrorAndUnwrap(t *testing.T) {
 		{
 			name:      "both",
 			hp:        &HandlerPanic{Value: "v", Original: orig, Cleanup: cl},
-			wantText:  "handler panic: v (while handling orig)",
+			wantText:  "handler panic: v (while handling orig; cleanup also failed: cl)",
 			wantOrig:  true,
 			wantClean: true,
 		},
@@ -1036,7 +1037,7 @@ func TestHandlerPanic_ErrorAndUnwrap(t *testing.T) {
 		{
 			name:      "cleanup only",
 			hp:        &HandlerPanic{Value: "v", Original: "plain", Cleanup: cl},
-			wantText:  "handler panic: v (while handling plain)",
+			wantText:  "handler panic: v (while handling plain; cleanup also failed: cl)",
 			wantClean: true,
 			sameAs:    cl,
 		},
@@ -1274,4 +1275,194 @@ func TestRun1_MapAndCleanupPanic(t *testing.T) {
 		}
 	}()
 	_, _ = Run1(func() int { panic(orig) }, On(func(error) { panic("boom") }))
+}
+
+// ============================================
+// v2.3: NearMiss tree walk, MapIs, HandlerPanic.Stack
+// ============================================
+
+// Same short name as errtypes.ValidationError, defined in a different package
+// to verify nearMissHint does not false-positive across packages.
+type ValidationError struct{}
+
+func (ValidationError) Error() string { return "local validation" }
+
+type cyclicUnwrapError struct {
+	next error
+}
+
+func (e *cyclicUnwrapError) Error() string { return "cyclic" }
+func (e *cyclicUnwrapError) Unwrap() error { return e.next }
+
+func TestRun_NearMiss_WrappedChain(t *testing.T) {
+	valErr := trycatcherrors.NewValidationError("email", "bad", 1001)
+	wrapped := fmt.Errorf("request invalid: %w", valErr)
+
+	// OnAs[*ValidationError] against %w-wrapped value ValidationError must produce NearMissError
+	err := Run(func() { panic(wrapped) },
+		OnAs(func(*trycatcherrors.ValidationError) { t.Error("pointer clause must not match value") }),
+	)
+	var nm *NearMissError
+	if !errors.As(err, &nm) {
+		t.Fatalf("Expected *NearMissError for wrapped chain, got %T %v", err, err)
+	}
+	if !strings.Contains(nm.Hint, "OnAs[*ValidationError]") || !strings.Contains(nm.Hint, "ValidationError") {
+		t.Fatalf("Unexpected Hint: %q", nm.Hint)
+	}
+	var got trycatcherrors.ValidationError
+	if !errors.As(err, &got) || got.Code != 1001 {
+		t.Fatalf("Unwrap should still reach wrapped ValidationError, got %v", err)
+	}
+
+	// errors.Join multi-unwrap tree with MapAs
+	joined := errors.Join(errors.New("first"), valErr)
+	err = Run(func() { panic(joined) },
+		MapAs(func(*trycatcherrors.ValidationError) error { return nil }),
+	)
+	if !errors.As(err, &nm) {
+		t.Fatalf("Expected *NearMissError for errors.Join tree, got %T %v", err, err)
+	}
+
+	// On (exact assertion) must NOT inspect inside %w wrapper for near-miss hints
+	err = Run(func() { panic(wrapped) },
+		On(func(trycatcherrors.ValidationError) { t.Error("exact On must not match wrapped error") }),
+	)
+	if errors.As(err, &nm) {
+		t.Fatalf("Exact On must not report near-miss for wrapped inner error, got %v", err)
+	}
+}
+
+func TestRun_NearMiss_CrossPackageSameName(t *testing.T) {
+	// Panicking with &gotrycatch.ValidationError must NOT trigger near-miss
+	// against OnAs[errtypes.ValidationError] even though both short names are "ValidationError".
+	err := Run(func() { panic(&ValidationError{}) },
+		OnAs(func(trycatcherrors.ValidationError) { t.Error("different package type must not match") }),
+	)
+	var nm *NearMissError
+	if errors.As(err, &nm) {
+		t.Fatalf("Cross-package same-name type must not produce NearMissError, got %v", err)
+	}
+}
+
+func TestRun_NearMiss_DoublePointerAndNilSafety(t *testing.T) {
+	v := trycatcherrors.NewValidationError("f", "m", 1)
+	p := &v
+	err := Run(func() { panic(&p) },
+		On(func(*trycatcherrors.ValidationError) {}),
+	)
+	var nm *NearMissError
+	if !errors.As(err, &nm) {
+		t.Fatalf("Expected *NearMissError for **T vs *T, got %T %v", err, err)
+	}
+	if !strings.Contains(nm.Hint, "*ValidationError") || !strings.Contains(nm.Hint, "**ValidationError") {
+		t.Fatalf("Expected pointer depths in hint, got %q", nm.Hint)
+	}
+
+	// Cyclic Unwrap must terminate cleanly inside nearMissHint/walkErrorTypes without hanging.
+	// (Note: stdlib errors.As itself does not cycle-check, so invoke nearMissHint directly.)
+	c1 := &cyclicUnwrapError{}
+	c2 := &cyclicUnwrapError{next: c1}
+	c1.next = c2
+	if got := nearMissHint(c1, []Clause{OnAs(func(trycatcherrors.ValidationError) {})}); got != "" {
+		t.Fatalf("Expected empty nearMissHint for cyclic error, got %q", got)
+	}
+
+	// Typed nil pointer panic must not dereference inside walkErrorTypes
+	var nilPtr *cyclicUnwrapError
+	if got := nearMissHint(nilPtr, []Clause{OnAs(func(trycatcherrors.ValidationError) {})}); got != "" {
+		t.Fatalf("Expected empty nearMissHint for typed nil pointer, got %q", got)
+	}
+	err = Run(func() { panic(nilPtr) },
+		On(func(trycatcherrors.ValidationError) {}),
+	)
+	if err == nil {
+		t.Fatal("Expected non-nil error for typed nil panic")
+	}
+
+	// Helper boundary cases
+	if s := shortTypeName(nil); s != "<nil>" {
+		t.Fatalf("shortTypeName(nil) = %q", s)
+	}
+	if s := formatType(reflect.TypeOf(0), 0); s != "int" {
+		t.Fatalf("formatType(int, 0) = %q", s)
+	}
+}
+
+func TestRun_MapIs(t *testing.T) {
+	notFound := errors.New("not found")
+	mapped := errors.New("mapped missing")
+	other := errors.New("other")
+
+	var laterCalled bool
+	err := Run(func() { panic(fmt.Errorf("load: %w", notFound)) },
+		MapIs(notFound, func(e error) error {
+			return fmt.Errorf("%w: %v", mapped, e)
+		}),
+		Any(func(interface{}) { laterCalled = true }),
+	)
+	if laterCalled {
+		t.Fatal("Later clauses must not run after MapIs")
+	}
+	if !errors.Is(err, mapped) {
+		t.Fatalf("Expected mapped error, got %v", err)
+	}
+
+	// Nil return marks panic handled
+	err = Run(func() { panic(notFound) },
+		MapIs(notFound, func(error) error { return nil }),
+	)
+	if err != nil {
+		t.Fatalf("nil return from MapIs should mark handled, got %v", err)
+	}
+
+	// Different sentinel falls through
+	err = Run(func() { panic(other) },
+		MapIs(notFound, func(error) error { t.Error("must not match"); return nil }),
+	)
+	if !errors.Is(err, other) {
+		t.Fatalf("Expected other to pass through, got %v", err)
+	}
+
+	// Non-error falls through
+	err = Run(func() { panic(42) },
+		MapIs(notFound, func(error) error { t.Error("must not match int"); return nil }),
+	)
+	var pe *PanicError
+	if !errors.As(err, &pe) || pe.Value != 42 {
+		t.Fatalf("Expected *PanicError(42), got %v", err)
+	}
+
+	// Nil target / nil handler are inert
+	err = Run(func() { panic(notFound) },
+		MapIs(nil, func(error) error { return mapped }),
+		MapIs(notFound, nil),
+	)
+	if !errors.Is(err, notFound) {
+		t.Fatalf("inert MapIs must not consume, got %v", err)
+	}
+}
+
+func TestRun_HandlerPanic_Stack(t *testing.T) {
+	if (&HandlerPanic{}).Stack() != nil {
+		t.Fatal("zero-value HandlerPanic should return nil Stack")
+	}
+
+	defer func() {
+		r := recover()
+		hp, ok := r.(*HandlerPanic)
+		if !ok {
+			t.Fatalf("Expected *HandlerPanic, got %T (%v)", r, r)
+		}
+		stack := hp.Stack()
+		if len(stack) == 0 {
+			t.Fatal("Expected non-empty Stack on HandlerPanic")
+		}
+		if !strings.Contains(stack[0], "TestRun_HandlerPanic_Stack") {
+			t.Fatalf("Expected top stack frame in TestRun_HandlerPanic_Stack, got %q (all: %v)", stack[0], stack)
+		}
+	}()
+
+	_ = Run(func() { panic("biz") },
+		On(func(string) { panic("handler blew up") }),
+	)
 }

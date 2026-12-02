@@ -8,9 +8,9 @@
 
 GoTryCatch 是一个利用 Go 泛型实现类型安全异常处理的 Go 库。它通过封装 Go 内置的 panic/recover 机制，为 Go 带来了类似 try-catch 的异常处理能力。
 
-**模块路径**: `github.com/linkerlin/gotrycatch`
-**Go 版本**: 1.21+（泛型支持所需；`panic(nil)` 检测语义依赖 1.21+）
-**版本**: 2.2.0
+**模块路径**: `github.com/linkerlin/gotrycatch/v2`
+**Go 版本**: 1.21+（泛型支持、`panic(nil)` 检测、`errors.Join` 与 `log/slog` 依赖 1.21+）
+**版本**: 2.4.0
 
 ## 常用命令
 
@@ -34,13 +34,17 @@ go build ./...
 
 ```
 /
+├── doc.go               # 包级文档入口
 ├── gotrycatch.go        # 主包 - Try/Catch/Finally 核心实现（blockCore 统一分发）
 ├── run.go               # v2 - Run/Run1 子句式 API + CatchAs + PanicError
+├── example_test.go      # 标准 Go Example 可编译文档测试
+├── fuzz_test.go         # NearMissError 模糊测试
 ├── gotrycatch_test.go   # 单元测试
 ├── run_test.go          # v2 API 测试
 ├── gotrycatch_bench_test.go # 基准测试
 ├── errtypes/
-│   └── errors.go        # 预定义错误类型（v2 正名；BaseError 嵌入，含堆栈、位置、时间戳）
+│   ├── errors.go        # 预定义错误类型（v2 正名；BaseError 嵌入，含堆栈、位置、时间戳）
+│   └── fuzz_test.go     # ToJSON 模糊测试
 ├── errors/
 │   ├── errors.go        # 兼容别名层（类型别名 + 构造函数直接绑定，仅保证编译兼容）
 │   └── forward_test.go  # 转发层验证测试
@@ -135,10 +139,10 @@ gotrycatch.AssertNoError(err, "operation")  // err 不为 nil 时抛出包装错
 |------|----------|----------|
 | `ValidationError` | Field, Message, Code | `NewValidationError(field, message, code)` |
 | `DatabaseError` | Operation, Table, Cause | `NewDatabaseError(operation, table, cause)` |
-| `NetworkError` | URL, StatusCode, Timeout | `NewNetworkError(url, code)` / `NewNetworkTimeoutError(url)` |
+| `NetworkError` | URL, StatusCode, Timeout, Cause | `NewNetworkError(url, code)` / `NewNetworkTimeoutError(url)` / `.WithCause(err)` |
 | `BusinessLogicError` | Rule, Details | `NewBusinessLogicError(rule, details)` |
-| `ConfigError` | Key, Value, Reason | `NewConfigError(key, value, reason)` |
-| `AuthError` | Operation, User, Reason | `NewAuthError(operation, user, reason)` |
+| `ConfigError` | Key, Value, Reason, Cause | `NewConfigError(key, value, reason)` / `.WithCause(err)` |
+| `AuthError` | Operation, User, Reason, Cause | `NewAuthError(operation, user, reason)` / `.WithCause(err)` |
 | `RateLimitError` | Resource, Limit, Current, RetryAfter | `NewRateLimitError(resource, limit, current, retryAfter)` |
 
 ### 错误类型方法
@@ -146,11 +150,13 @@ gotrycatch.AssertNoError(err, "operation")  // err 不为 nil 时抛出包装错
 ```go
 err := errtypes.NewValidationError("email", "invalid", 1001)
 
-err.Error()     // string - 错误描述（含位置信息）
-err.ToMap()     // map[string]interface{} - 结构化数据
-err.ToJSON()    // ([]byte, error) - JSON 格式
-err.Unwrap()    // error - 底层错误（DatabaseError 支持）
-err.Is(target)  // bool - 错误匹配判断
+err.Error()       // string - 错误描述（含位置信息）
+err.ToMap()       // map[string]interface{} - 结构化数据
+err.ToJSON()      // ([]byte, error) - JSON 格式
+err.MarshalJSON() // ([]byte, error) - json.Marshaler，与 ToJSON 一致
+err.LogValue()    // slog.Value - slog.LogValuer 零依赖结构化日志
+err.Unwrap()      // error - 底层错误（DatabaseError 与 WithCause 支持）
+err.Is(target)    // bool - 错误匹配判断
 ```
 
 ## v2 核心 API：Run 子句式（推荐）
@@ -169,10 +175,10 @@ if err != nil { /* 未处理 panic 以 error 返回；error 型 panic 直通，�
 v, err := gotrycatch.Run1(func() int { return compute() }, clauses...)  // 带返回值；nil 函数返回 (零值, nil)
 ```
 
-- 实现在 `run.go`：`Clause`/`On`/`OnAs`/`OnIs`/`Map`/`MapAs`/`Any`/`Cleanup`/`Run`/`Run1`/`CatchAs`/`CatchAsWithResult`/`PanicError`/`HandlerPanic`/`NearMissError`
-- `E` 与 `*E` 是两个 `OnAs`/`MapAs`/`CatchAs` 目标。构造函数返回值。只差指针且未处理时，返回 `*NearMissError`（`Unwrap` 为原错误）
-- `OnAs[error]` / `On[error]` 会消费全部 error。哨兵用 `OnIs`，放在宽子句前面
-- `Cleanup` 都执行。清理 panic 进入 `Run` 的返回值，并与未处理业务错误 `errors.Join`。handler panic 在清理之后以 `*HandlerPanic` 传播（`Value` / `Original`）
+- 实现在 `run.go`：`Clause`/`On`/`OnAs`/`OnIs`/`Map`/`MapAs`/`MapIs`/`Any`/`Cleanup`/`Run`/`Run1`/`CatchAs`/`CatchAsWithResult`/`PanicError`/`HandlerPanic`/`NearMissError`
+- `E` 与 `*E` 是两个 `OnAs`/`MapAs`/`CatchAs` 目标。构造函数返回值。只差指针深度且未处理时（`OnAs`/`MapAs` 穿透 `%w` 与 `errors.Join` 树检查，且严格按 `reflect.Type` 判等避免跨包同名误报），返回 `*NearMissError`（`Unwrap` 为原错误）
+- `OnAs[error]` / `On[error]` 会消费全部 error。哨兵用 `OnIs`/`MapIs`，放在宽子句前面
+- `Cleanup` 都执行。清理 panic 进入 `Run` 的返回值，并与未处理业务错误 `errors.Join`。handler panic 在清理之后以 `*HandlerPanic` 传播（`Value` / `Original` / `Cleanup` / `Stack()`）
 - `TryBlock.Err()` / `TryBlockWithResult.Err()` 把捕获的 panic 桥接为 error；非 error panic 的 `*PanicError` 带捕获栈。`Finally` 重抛原值，栈从重抛点开始，需要栈时先 `Err()`
 - `TryBlockWithResult.Result()` 在未处理时返回 `(零值, Err())`。`OrElse` 丢弃 panic
 - `CanonicalErrorType()` 返回去指针短类型名（Agent 消费）

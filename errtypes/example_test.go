@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/linkerlin/gotrycatch/errtypes"
+	"github.com/linkerlin/gotrycatch/v2/errtypes"
 )
 
 // Mirrors the custom-error example in USAGE.md. It must compile outside errtypes.

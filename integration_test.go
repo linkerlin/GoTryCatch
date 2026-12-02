@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	trycatcherrors "github.com/linkerlin/gotrycatch/errors"
+	trycatcherrors "github.com/linkerlin/gotrycatch/v2/errtypes"
 )
 
 // =============================================================================

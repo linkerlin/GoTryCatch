@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/linkerlin/gotrycatch/errtypes"
+	"github.com/linkerlin/gotrycatch/v2/errtypes"
 )
 
 // Verifies the compatibility layer forwards to errtypes with identical behavior.
