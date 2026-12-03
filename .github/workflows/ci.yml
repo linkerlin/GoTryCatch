@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        go: ['1.21.x', '1.25.x']
+        go: ['1.27.x']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -33,12 +33,12 @@ jobs:
         run: go test -race -timeout 60s ./...
 
       - name: Coverage gate (>= 98% for main & errtypes)
-        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.25.x'
+        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.x'
         shell: bash
         run: |
           out=$(go test -cover . ./errtypes)
           echo "$out"
-          for pkg in "github.com/linkerlin/gotrycatch/v2" "github.com/linkerlin/gotrycatch/v2/errtypes"; do
+          for pkg in "github.com/linkerlin/gotrycatch/v3" "github.com/linkerlin/gotrycatch/v3/errtypes"; do
             cov=$(printf '%s\n' "$out" | awk -v p="$pkg" '$2==p { gsub(/%/,"",$5); print $5 }')
             if [ -z "$cov" ]; then
               echo "Missing coverage line for $pkg"
@@ -59,13 +59,13 @@ jobs:
         run: go test -run '^$' -bench . -benchtime 1x ./...
 
       - name: Fuzz (smoke)
-        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.25.x'
+        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.x'
         run: |
           go test -fuzz=FuzzNearMissError -fuzztime=5s .
           go test -fuzz=FuzzErrorToJSON -fuzztime=5s ./errtypes
 
       - name: Version & README badge consistency
-        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.25.x'
+        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.x'
         shell: bash
         run: |
           ver=$(sed -n 's/^const Version = "\(.*\)"/\1/p' gotrycatch.go)
@@ -80,11 +80,14 @@ jobs:
 
   lint:
     runs-on: ubuntu-latest
+    # golangci-lint is still built with go1.26, which cannot parse Go 1.27
+    # generic methods. Keep it advisory until a go1.27 toolchain ships.
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.25.x'
+          go-version: '1.27.x'
       - uses: golangci/golangci-lint-action@v7
         with:
-          version: v2.1.6
+          version: latest

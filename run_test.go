@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	trycatcherrors "github.com/linkerlin/gotrycatch/v2/errtypes"
+	trycatcherrors "github.com/linkerlin/gotrycatch/v3/errtypes"
 )
 
 // ============================================
@@ -99,7 +99,7 @@ func TestRun_OnAs_PointerForm(t *testing.T) {
 	// pointer panics match pointer clauses — E and *E are distinct As targets
 	dbErr := &trycatcherrors.DatabaseError{Operation: "DELETE", Table: "rows"}
 	var caught *trycatcherrors.DatabaseError
-	err := Run(func() { panic(fmt.Errorf("wrap: %w", dbErr)) },
+	err := Run(func() { panic(fmt.Errorf("wrap: %w", error(dbErr))) },
 		OnAs(func(e *trycatcherrors.DatabaseError) { caught = e }),
 	)
 	if err != nil {
@@ -356,7 +356,7 @@ func TestCatchAs_WrappedPanic(t *testing.T) {
 	tb := Try(func() { panic(fmt.Errorf("job failed: %w", inner)) })
 
 	var caught trycatcherrors.DatabaseError
-	tb = CatchAs(tb, func(e trycatcherrors.DatabaseError) { caught = e })
+	tb = tb.CatchAs(func(e trycatcherrors.DatabaseError) { caught = e })
 
 	if !tb.IsHandled() {
 		t.Error("Expected handled")
@@ -371,7 +371,7 @@ func TestCatchAs_ExactSemanticsUnchangedForCatch(t *testing.T) {
 	tb := Try(func() { panic(fmt.Errorf("wrapped: %w", inner)) })
 
 	// plain Catch must NOT match through the wrapper (v1 semantics preserved)
-	tb = Catch[trycatcherrors.ValidationError](tb, func(e trycatcherrors.ValidationError) {
+	tb = tb.Catch(func(e trycatcherrors.ValidationError) {
 		t.Error("plain Catch must not penetrate wrappers")
 	})
 	if tb.IsHandled() {
@@ -381,13 +381,13 @@ func TestCatchAs_ExactSemanticsUnchangedForCatch(t *testing.T) {
 
 func TestCatchAs_NilSafety(t *testing.T) {
 	var nilTb *TryBlock
-	out := CatchAs(nilTb, func(e *trycatcherrors.DatabaseError) {})
+	out := nilTb.CatchAs(func(e *trycatcherrors.DatabaseError) {})
 	if out == nil {
 		t.Error("Expected non-nil TryBlock for nil input")
 	}
 
 	tb := Try(func() { panic("x") })
-	if out := CatchAs[*trycatcherrors.DatabaseError](tb, nil); out != tb {
+	if out := tb.CatchAs[error](nil); out != tb {
 		t.Error("Expected same TryBlock for nil handler")
 	}
 }
@@ -397,7 +397,7 @@ func TestCatchAsWithResult_WrappedPanic(t *testing.T) {
 	tb := TryWithResult(func() string { panic(fmt.Errorf("call failed: %w", inner)) })
 
 	var retryAfter int
-	tb = CatchAsWithResult(tb, func(e trycatcherrors.RateLimitError) { retryAfter = e.RetryAfter })
+	tb = tb.CatchAs(func(e trycatcherrors.RateLimitError) { retryAfter = e.RetryAfter })
 
 	if !tb.IsHandled() {
 		t.Error("Expected handled")
@@ -485,14 +485,14 @@ func TestPanicError_NonErrorValue(t *testing.T) {
 func TestCatchWithResult_AllNilPaths(t *testing.T) {
 	// nil TryBlockWithResult + nil handler: must not panic, returns fresh block
 	var nilTb *TryBlockWithResult[int]
-	out := CatchWithResult[int, string](nilTb, nil)
+	out := nilTb.Catch[any](nil)
 	if out == nil {
 		t.Error("Expected non-nil TryBlockWithResult for nil input")
 	}
 
 	// nil handler with existing error: unchanged
 	tb := TryWithResult(func() int { panic("e") })
-	if out := CatchWithResult[int, string](tb, nil); out != tb {
+	if out := tb.Catch[any](nil); out != tb {
 		t.Error("Expected same TryBlockWithResult for nil handler")
 	}
 }
@@ -589,7 +589,7 @@ func TestOrElseGet_NilReceiver(t *testing.T) {
 func TestCatchAsWithResult_NonMatching(t *testing.T) {
 	var handlerCalled bool
 	tb := TryWithResult(func() int { panic("plain string") })
-	tb = CatchAsWithResult(tb, func(e trycatcherrors.DatabaseError) { handlerCalled = true })
+	tb = tb.CatchAs(func(e trycatcherrors.DatabaseError) { handlerCalled = true })
 	if handlerCalled {
 		t.Error("Handler must not be called for non-matching panic")
 	}
@@ -609,7 +609,7 @@ func TestDispatch_DebugMismatchBranch(t *testing.T) {
 
 	// 开启调试 + 类型不匹配 → debugLog 的 mismatch 分支（含 *new(T) 求值）
 	tb := Try(func() { panic(42) })
-	tb = Catch[string](tb, func(err string) {})
+	tb = tb.Catch(func(err string) {})
 	if tb.IsHandled() {
 		t.Error("Expected unhandled for type mismatch")
 	}
@@ -622,27 +622,27 @@ func TestCatchAs_DebugAndMismatchBranches(t *testing.T) {
 
 	// 未匹配 → else 分支（debug 输出 "no %T in error chain"）
 	tb := Try(func() { panic("plain") })
-	tb = CatchAs(tb, func(e trycatcherrors.DatabaseError) {})
+	tb = tb.CatchAs(func(e trycatcherrors.DatabaseError) {})
 	if tb.IsHandled() {
 		t.Error("Expected unhandled")
 	}
 
 	// 匹配 → debug 命中分支
 	tb2 := Try(func() { panic(trycatcherrors.NewValidationError("f", "m", 1)) })
-	tb2 = CatchAs(tb2, func(e trycatcherrors.ValidationError) {})
+	tb2 = tb2.CatchAs(func(e trycatcherrors.ValidationError) {})
 	if !tb2.IsHandled() {
 		t.Error("Expected handled")
 	}
 
 	// CatchAsWithResult：nil handler 分支
 	var nilTb *TryBlockWithResult[int]
-	if out := CatchAsWithResult[int, error](nilTb, nil); out == nil {
+	if out := nilTb.CatchAs[error](nil); out == nil {
 		t.Error("Expected non-nil TryBlockWithResult for nil input + nil handler")
 	}
 
 	// CatchAsWithResult：匹配时 debug 命中分支
 	tb3 := TryWithResult(func() int { panic(trycatcherrors.NewConfigError("k", "v", "r")) })
-	tb3 = CatchAsWithResult(tb3, func(e trycatcherrors.ConfigError) {})
+	tb3 = tb3.CatchAs(func(e trycatcherrors.ConfigError) {})
 	if !tb3.IsHandled() {
 		t.Error("Expected handled")
 	}
@@ -704,7 +704,7 @@ func TestCanonicalType_UnknownTypeName(t *testing.T) {
 func TestCatchAsWithResult_NilHandlerNonNilTb(t *testing.T) {
 	// tb 非 nil + handler nil → 原样返回（debug 分支）
 	tb := TryWithResult(func() int { panic("e") })
-	if out := CatchAsWithResult[int, error](tb, nil); out != tb {
+	if out := tb.CatchAs[error](nil); out != tb {
 		t.Error("Expected same TryBlockWithResult for nil handler")
 	}
 }

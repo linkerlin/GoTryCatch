@@ -2,6 +2,20 @@
 
 > v1.4 到 v2.0 的方案已落地。v2.1 – v2.5 的演进评估在本地《演进方案.md》（已加入 .gitignore）。本文件保留勾选记录。
 
+## 第十三阶段：v3.0 泛型方法与现代化 API ✅
+
+- [x] 模块升级为 `github.com/linkerlin/gotrycatch/v3`，最低 Go 版本提升至 **1.27**（泛型方法）
+- [x] `Catch` / `CatchAs` 收回为 `*TryBlock` 与 `*TryBlockWithResult[T]` 的泛型方法，调用点从 handler 推导 E；删除 `CatchWithResult` / `CatchAsWithResult` / `CatchAnyWithResult` / 包级 `Catch` / `CatchAs`
+- [x] `TryBlockWithResult` 新增 `Then` / `ThenErr` / `Recover` / `RecoverAs` 结果管道
+- [x] 新增 `Policy`：可复用子句集 + 泛型 `Run1`
+- [x] 新增 `Scope`：请求/测试级调试开关、`*slog.Logger`、公共 Cleanup、泛型 `Try`/`TryWithResult`/`Run1`/`Must`
+- [x] 新增 `TryBlock.ErrorAs[E]` / `TryBlock.ValueAs[T]` 与 `TryBlockWithResult.ErrorAs[E]`
+- [x] `blockCore.dispatch[E]` / `dispatchAs[E]` 收拢唯一分发实现；调试输出可走 Scope
+- [x] 删除 `errors/` 兼容别名包；`errtypes` 为唯一错误类型入口
+- [x] 全量迁移测试到 v3 API，新增 `v3_test.go`；CI 改为 Go 1.27 矩阵与 `/v3` 覆盖率路径
+- [x] 同步 README（双语）、USAGE、AGENTS、SKILL、教程、cmd/demo（12 个 Demo）
+- [x] `Version` → `3.0.0`
+
 ## 第十二阶段：v2.5 行为修正（零值 Is 护栏与 Try(nil) 对齐）✅
 
 - [x] `errtypes` 其余 6 种内置类型（`DatabaseError`、`NetworkError`、`BusinessLogicError`、`ConfigError`、`AuthError`、`RateLimitError`）的 `Is` 补齐非空关键字段护栏，防止零值结构体互认

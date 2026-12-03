@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/linkerlin/gotrycatch/v2/errtypes"
+	"github.com/linkerlin/gotrycatch/v3/errtypes"
 )
 
 func FuzzNearMissError(f *testing.F) {

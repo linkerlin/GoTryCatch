@@ -1,3 +1,3 @@
-module github.com/linkerlin/gotrycatch/v2
+module github.com/linkerlin/gotrycatch/v3
 
-go 1.21
+go 1.27.0

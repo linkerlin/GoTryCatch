@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	trycatcherrors "github.com/linkerlin/gotrycatch/v2/errtypes"
+	trycatcherrors "github.com/linkerlin/gotrycatch/v3/errtypes"
 )
 
 // assertBaseFields 校验所有错误类型共有的 BaseError 字段（File/Line/Timestamp/Stack）与 ToMap 的 type 键。
@@ -67,7 +67,7 @@ func TestCatch_MatchingType(t *testing.T) {
 		panic(expectedErr)
 	})
 
-	tb = Catch[string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		caughtErr = err
 		handlerCalled = true
 	})
@@ -91,7 +91,7 @@ func TestCatch_NonMatchingType(t *testing.T) {
 		panic(expectedErr)
 	})
 
-	tb = Catch[string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		handlerCalled = true
 	})
 
@@ -110,11 +110,11 @@ func TestCatch_MultipleHandlers(t *testing.T) {
 		panic("test error")
 	})
 
-	tb = Catch[int](tb, func(err int) {
+	tb = tb.Catch(func(err int) {
 		intHandlerCalled = true
 	})
 
-	tb = Catch[string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		stringHandlerCalled = true
 	})
 
@@ -162,7 +162,7 @@ func TestFinally_WithHandledException(t *testing.T) {
 		panic("test error")
 	})
 
-	tb = Catch[string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		handlerCalled = true
 	})
 
@@ -437,11 +437,11 @@ func TestIntegration_CompleteWorkflow(t *testing.T) {
 		panic(trycatcherrors.NewValidationError("name", "required", 1001))
 	})
 
-	tb = Catch[trycatcherrors.DatabaseError](tb, func(err trycatcherrors.DatabaseError) {
+	tb = tb.Catch(func(err trycatcherrors.DatabaseError) {
 		steps = append(steps, "database_handler_called")
 	})
 
-	tb = Catch[trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+	tb = tb.Catch(func(err trycatcherrors.ValidationError) {
 		steps = append(steps, "validation_handler_called")
 		if err.Field != "name" || err.Code != 1001 {
 			t.Errorf("Unexpected validation error: %+v", err)
@@ -527,7 +527,7 @@ func TestIsHandled(t *testing.T) {
 	}
 
 	// 已处理
-	tb = Catch[string](tb, func(err string) {})
+	tb = tb.Catch(func(err string) {})
 	if !tb.IsHandled() {
 		t.Error("Expected IsHandled to be true after Catch")
 	}
@@ -642,7 +642,7 @@ func TestSetDebug_Concurrent(t *testing.T) {
 				SetDebug(on)
 				_ = IsDebug()
 				tb := Try(func() { panic("probe") })
-				tb = Catch[string](tb, func(err string) {})
+				tb = tb.Catch(func(err string) {})
 			}
 			done <- struct{}{}
 		}(g%2 == 0)
@@ -728,7 +728,7 @@ func TestTryWithResult_Catch(t *testing.T) {
 		panic(trycatcherrors.NewValidationError("field", "invalid", 1001))
 	})
 
-	tb = CatchWithResult[int, trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+	tb = tb.Catch(func(err trycatcherrors.ValidationError) {
 		// 处理错误
 	})
 
@@ -763,7 +763,7 @@ func TestTryWithResult_Finally_WithHandledError(t *testing.T) {
 		panic("error")
 	})
 
-	tb = CatchWithResult[int, string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		// 处理错误
 	})
 
@@ -914,7 +914,7 @@ func TestCatch_NilHandler(t *testing.T) {
 	})
 
 	// Passing nil handler should not crash
-	tb = Catch[string](tb, nil)
+	tb = tb.Catch[any](nil)
 
 	// Error should still be present but not handled
 	if tb.GetError() != "test error" {
@@ -946,7 +946,7 @@ func TestFinally_NilHandler(t *testing.T) {
 		panic("test error")
 	})
 
-	tb = Catch[string](tb, func(err string) {})
+	tb = tb.Catch(func(err string) {})
 
 	// Finally with nil handler should not panic
 	tb.Finally(nil)
@@ -988,7 +988,7 @@ func TestCatch_PanicInHandler(t *testing.T) {
 		panic("original error")
 	})
 
-	Catch[string](tb, func(err string) {
+	tb.Catch(func(err string) {
 		panic("handler panic")
 	})
 }
@@ -1009,7 +1009,7 @@ func TestFinally_CalledAfterCatchPanic(t *testing.T) {
 	})
 
 	// This panic propagates before Finally is called
-	Catch[string](tb, func(err string) {
+	tb.Catch(func(err string) {
 		panic("catch panic")
 	})
 
@@ -1025,7 +1025,7 @@ func TestNestedTryCatch(t *testing.T) {
 		innerTb := Try(func() {
 			panic("inner error")
 		})
-		innerTb = Catch[string](innerTb, func(err string) {
+		innerTb = innerTb.Catch(func(err string) {
 			innerHandlerCalled = true
 			if err != "inner error" {
 				t.Errorf("Unexpected inner error: %v", err)
@@ -1037,7 +1037,7 @@ func TestNestedTryCatch(t *testing.T) {
 		panic("outer error")
 	})
 
-	tb = Catch[string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		outerHandlerCalled = true
 		if err != "outer error" {
 			t.Errorf("Unexpected outer error: %v", err)
@@ -1066,7 +1066,7 @@ func TestEmptyStringPanic(t *testing.T) {
 
 	// Should still be able to catch empty string
 	var caught bool
-	tb = Catch[string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		caught = true
 		if err != "" {
 			t.Errorf("Expected empty string, got %v", err)
@@ -1106,7 +1106,7 @@ func TestIntegerPanicValue(t *testing.T) {
 	}
 
 	var caught bool
-	tb = Catch[int](tb, func(err int) {
+	tb = tb.Catch(func(err int) {
 		caught = true
 		if err != 42 {
 			t.Errorf("Expected 42, got %v", err)
@@ -1129,7 +1129,7 @@ func TestStructPanicValue(t *testing.T) {
 	})
 
 	var caught bool
-	tb = Catch[CustomError](tb, func(err CustomError) {
+	tb = tb.Catch(func(err CustomError) {
 		caught = true
 		if err.Code != 500 || err.Message != "internal error" {
 			t.Errorf("Unexpected error: %+v", err)
@@ -1174,12 +1174,12 @@ func TestCatch_OrderMatters(t *testing.T) {
 	})
 
 	// First try to catch as int (won't match)
-	tb = Catch[int](tb, func(err int) {
+	tb = tb.Catch(func(err int) {
 		// Should not be called
 	})
 
 	// Then catch as string (will match)
-	tb = Catch[string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		stringHandlerCalled = true
 	})
 
@@ -1249,7 +1249,7 @@ func TestConcurrentTryCatch(t *testing.T) {
 					}
 				})
 
-				tb = Catch[string](tb, func(err string) {
+				tb = tb.Catch(func(err string) {
 					if err != "error" {
 						t.Errorf("Goroutine %d: unexpected error: %v", id, err)
 					}
@@ -1283,7 +1283,7 @@ func TestTryWithResultConcurrent(t *testing.T) {
 					return i
 				})
 
-				tb = CatchWithResult[int, string](tb, func(err string) {})
+				tb = tb.Catch(func(err string) {})
 
 				result := tb.OrElse(0)
 				_ = result
@@ -1308,7 +1308,7 @@ func TestDebugMode_DoesNotAffectBehavior(t *testing.T) {
 	tb := Try(func() {
 		panic("test")
 	})
-	tb = Catch[string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		handlerCalled = true
 	})
 
@@ -1380,7 +1380,7 @@ func TestErrorInterface_PanicValue(t *testing.T) {
 	}
 
 	var caught bool
-	tb = Catch[error](tb, func(e error) {
+	tb = tb.Catch(func(e error) {
 		caught = true
 		if e != err {
 			t.Errorf("Expected %v, got %v", err, e)
@@ -1404,7 +1404,7 @@ func TestCatchAnyWithResult_BasicUsage(t *testing.T) {
 		panic("any error")
 	})
 
-	tb = CatchAnyWithResult(tb, func(err interface{}) {
+	tb = tb.CatchAny(func(err interface{}) {
 		caught = true
 		caughtErr = err
 	})
@@ -1423,7 +1423,7 @@ func TestCatchAnyWithResult_BasicUsage(t *testing.T) {
 func TestCatchAnyWithResult_NilTryBlock(t *testing.T) {
 	var nilTb *TryBlockWithResult[int]
 
-	result := CatchAnyWithResult(nilTb, func(err interface{}) {
+	result := nilTb.CatchAny(func(err interface{}) {
 		t.Error("Handler should not be called for nil TryBlock")
 	})
 
@@ -1437,7 +1437,7 @@ func TestCatchAnyWithResult_NilHandler(t *testing.T) {
 		panic("error")
 	})
 
-	result := CatchAnyWithResult[int](tb, nil)
+	result := tb.CatchAny(nil)
 	if result != tb {
 		t.Error("Expected same TryBlock when handler is nil")
 	}
@@ -1450,11 +1450,11 @@ func TestCatchAnyWithResult_AlreadyHandled(t *testing.T) {
 		panic("error")
 	})
 
-	tb = CatchWithResult[int, string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		// Handle error
 	})
 
-	tb = CatchAnyWithResult(tb, func(err interface{}) {
+	tb = tb.CatchAny(func(err interface{}) {
 		catchAnyCalled = true
 	})
 
@@ -1470,7 +1470,7 @@ func TestCatchAnyWithResult_NoError(t *testing.T) {
 		return 42
 	})
 
-	tb = CatchAnyWithResult(tb, func(err interface{}) {
+	tb = tb.CatchAny(func(err interface{}) {
 		handlerCalled = true
 	})
 
@@ -1525,7 +1525,7 @@ func TestTryBlockWithResult_Finally_UnhandledErrorRethrow(t *testing.T) {
 func TestCatchWithResult_NilTryBlock(t *testing.T) {
 	var nilTb *TryBlockWithResult[int]
 
-	result := CatchWithResult[int, string](nilTb, func(err string) {
+	result := nilTb.Catch(func(err string) {
 		t.Error("Handler should not be called for nil TryBlock")
 	})
 
@@ -1539,7 +1539,7 @@ func TestCatchWithResult_NilHandler(t *testing.T) {
 		panic("error")
 	})
 
-	result := CatchWithResult[int, string](tb, nil)
+	result := tb.Catch[any](nil)
 	if result != tb {
 		t.Error("Expected same TryBlock when handler is nil")
 	}
@@ -1552,11 +1552,11 @@ func TestCatchWithResult_AlreadyHandled(t *testing.T) {
 		panic("error")
 	})
 
-	tb = CatchWithResult[int, string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		// First handler
 	})
 
-	tb = CatchWithResult[int, string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		secondHandlerCalled = true
 	})
 
@@ -1572,7 +1572,7 @@ func TestCatchWithResult_NonMatchingType(t *testing.T) {
 		panic(123) // int panic, not string
 	})
 
-	tb = CatchWithResult[int, string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		handlerCalled = true
 	})
 
@@ -1587,7 +1587,7 @@ func TestCatchWithResult_NonMatchingType(t *testing.T) {
 func TestCatch_NilTryBlock(t *testing.T) {
 	var nilTb *TryBlock
 
-	result := Catch[string](nilTb, func(err string) {
+	result := nilTb.Catch(func(err string) {
 		t.Error("Handler should not be called for nil TryBlock")
 	})
 
@@ -1601,7 +1601,7 @@ func TestCatch_NilHandler_EdgeCase(t *testing.T) {
 		panic("error")
 	})
 
-	result := Catch[string](tb, nil)
+	result := tb.Catch[any](nil)
 	if result != tb {
 		t.Error("Expected same TryBlock when handler is nil")
 	}
@@ -1614,11 +1614,11 @@ func TestCatch_AlreadyHandled(t *testing.T) {
 		panic("error")
 	})
 
-	tb = Catch[string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		// First handler
 	})
 
-	tb = Catch[string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		secondHandlerCalled = true
 	})
 
@@ -1634,7 +1634,7 @@ func TestCatch_NoError(t *testing.T) {
 		// No panic
 	})
 
-	tb = Catch[string](tb, func(err string) {
+	tb = tb.Catch(func(err string) {
 		handlerCalled = true
 	})
 
@@ -1663,8 +1663,8 @@ func TestVersion_Exists(t *testing.T) {
 	if Version == "" {
 		t.Error("Version should not be empty")
 	}
-	if Version != "2.5.0" {
-		t.Errorf("Version = %s, want 2.5.0", Version)
+	if Version != "3.0.0" {
+		t.Errorf("Version = %s, want 3.0.0", Version)
 	}
 }
 
@@ -1707,7 +1707,7 @@ func TestResult(t *testing.T) {
 	}
 
 	tb := TryWithResult(func() int { panic("handled") })
-	tb = CatchWithResult[int, string](tb, func(string) {})
+	tb = tb.Catch(func(string) {})
 	v, err = tb.Result()
 	if err != nil || v != 0 {
 		t.Fatalf("handled: got (%d, %v)", v, err)
@@ -1728,7 +1728,7 @@ func TestSetDebugOutput(t *testing.T) {
 	SetDebugOutput(&buf)
 	SetDebug(true)
 	tb := Try(func() { panic("x") })
-	_ = Catch[int](tb, func(int) {})
+	_ = tb.Catch(func(int) {})
 	if !strings.Contains(buf.String(), "does not match") {
 		t.Fatalf("expected mismatch log, got %q", buf.String())
 	}
@@ -1736,7 +1736,7 @@ func TestSetDebugOutput(t *testing.T) {
 	buf.Reset()
 	var buf2 bytes.Buffer
 	SetDebugOutput(&buf2)
-	_ = Catch[int](Try(func() { panic("y") }), func(int) {})
+	_ = Try(func() { panic("y") }).Catch(func(int) {})
 	if buf.Len() != 0 {
 		t.Fatalf("old buffer still received logs: %q", buf.String())
 	}
@@ -1748,7 +1748,7 @@ func TestSetDebugOutput(t *testing.T) {
 	SetDebugOutput(nil)
 	buf2.Reset()
 	SetDebug(true)
-	_ = Catch[int](Try(func() { panic("z") }), func(int) {})
+	_ = Try(func() { panic("z") }).Catch(func(int) {})
 	if buf2.Len() != 0 {
 		t.Fatalf("nil writer should leave the previous buffer, got %q", buf2.String())
 	}
@@ -1863,8 +1863,8 @@ func TestDebugMode_CatchAnyRethrowAndCatchAsWithResult(t *testing.T) {
 	// CatchAsWithResult mismatch debug log
 	buf.Reset()
 	tbr := TryWithResult(func() int { panic("plain") })
-	tbr = CatchAsWithResult(tbr, func(trycatcherrors.DatabaseError) {})
-	if tbr.IsHandled() || !strings.Contains(buf.String(), "CatchAsWithResult: no") {
+	tbr = tbr.CatchAs(func(trycatcherrors.DatabaseError) {})
+	if tbr.IsHandled() || !strings.Contains(buf.String(), "CatchAs: no") {
 		t.Fatalf("expected CatchAsWithResult mismatch debug log, got %q", buf.String())
 	}
 }

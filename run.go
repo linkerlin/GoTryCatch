@@ -334,7 +334,11 @@ func Cleanup(fn func()) Clause {
 //     so errors.Is/errors.As work end-to-end.
 //
 // A nil fn is a no-op returning nil. Cleanups still run.
-func Run(fn func(), clauses ...Clause) (unhandled error) {
+func Run(fn func(), clauses ...Clause) error {
+	return run(fn, nil, clauses...)
+}
+
+func run(fn func(), scope *Scope, clauses ...Clause) (unhandled error) {
 	var cleanups []func(interface{})
 	for _, c := range clauses {
 		if c.cleanup && c.run != nil {
@@ -374,7 +378,7 @@ func Run(fn func(), clauses ...Clause) (unhandled error) {
 	defer func() {
 		if r := recover(); r != nil {
 			origin = r
-			unhandled = dispatchClauses(r, clauses)
+			unhandled = dispatchClauses(r, clauses, scope)
 		}
 	}()
 
@@ -405,7 +409,7 @@ func Run1[T any](fn func() T, clauses ...Clause) (T, error) {
 // Returns nil when handled, the handler's error for a translate clause,
 // or the unhandled panic bridged to error. A same-name pointer mismatch
 // that nothing handled is wrapped in *NearMissError.
-func dispatchClauses(r interface{}, clauses []Clause) error {
+func dispatchClauses(r interface{}, clauses []Clause, scope *Scope) error {
 	for i, c := range clauses {
 		if c.cleanup || (c.run == nil && c.translate == nil) {
 			continue
@@ -413,9 +417,9 @@ func dispatchClauses(r interface{}, clauses []Clause) error {
 		if c.match != nil && !c.match(r) {
 			continue
 		}
-		if c.match == nil && debugMode.Load() {
+		if c.match == nil && scope.debugOn() {
 			if hint := nearMissHint(r, clauses[:i]); hint != "" {
-				debugLog("Run: %s", hint)
+				scope.logf("Run: %s", hint)
 			}
 		}
 		if c.translate != nil {
@@ -552,64 +556,4 @@ func walkErrorTypes(v interface{}, visit func(reflect.Type) bool) {
 	}
 
 	walk(v, 0)
-}
-
-// ============================================
-// CatchAs - errors.As semantics for the Try/TryWithResult chains
-// ============================================
-
-// CatchAs handles panics of error type E using errors.As semantics,
-// penetrating fmt.Errorf("%w", ...) wrappers.
-// E and *E are distinct targets: a value does not match *E, and a pointer
-// does not match E. errtypes constructors return values.
-// Use it exactly like Catch; the v1 exact-assertion behavior of Catch
-// is unchanged.
-func CatchAs[E error](tb *TryBlock, handler func(E)) *TryBlock {
-	if tb == nil {
-		debugLog("CatchAs: TryBlock is nil, returning empty TryBlock")
-		return &TryBlock{}
-	}
-	if handler == nil {
-		debugLog("CatchAs: handler is nil, returning TryBlock unchanged")
-		return tb
-	}
-	if tb.err != nil && !tb.handled {
-		if e, ok := asMatch[E](tb.err); ok {
-			if debugMode.Load() {
-				debugLog("CatchAs: matched %T via errors.As", e)
-			}
-			handler(e)
-			tb.handled = true
-		} else if debugMode.Load() {
-			var zero E
-			debugLog("CatchAs: no %T in error chain of %T", zero, tb.err)
-		}
-	}
-	return tb
-}
-
-// CatchAsWithResult is CatchAs for TryBlockWithResult chains.
-// E and *E are distinct targets, same as CatchAs.
-func CatchAsWithResult[T any, E error](tb *TryBlockWithResult[T], handler func(E)) *TryBlockWithResult[T] {
-	if tb == nil {
-		debugLog("CatchAsWithResult: TryBlockWithResult is nil")
-		return &TryBlockWithResult[T]{}
-	}
-	if handler == nil {
-		debugLog("CatchAsWithResult: handler is nil, returning TryBlockWithResult unchanged")
-		return tb
-	}
-	if tb.err != nil && !tb.handled {
-		if e, ok := asMatch[E](tb.err); ok {
-			if debugMode.Load() {
-				debugLog("CatchAsWithResult: matched %T via errors.As", e)
-			}
-			handler(e)
-			tb.handled = true
-		} else if debugMode.Load() {
-			var zero E
-			debugLog("CatchAsWithResult: no %T in error chain of %T", zero, tb.err)
-		}
-	}
-	return tb
 }

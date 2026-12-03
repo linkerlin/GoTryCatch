@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	trycatcherrors "github.com/linkerlin/gotrycatch/v2/errtypes"
+	trycatcherrors "github.com/linkerlin/gotrycatch/v3/errtypes"
 )
 
 // =============================================================================
@@ -39,7 +39,7 @@ func TestHTTPServer_ValidationErrorHandling(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]string{"status": "success", "username": username})
 		})
 
-		tb = Catch[trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+		tb = tb.Catch(func(err trycatcherrors.ValidationError) {
 			caught = true
 			responseCode = http.StatusBadRequest
 			responseBody = err.ToMap()
@@ -123,7 +123,7 @@ func TestHTTPServer_AuthErrorHandling(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]string{"status": "authenticated"})
 		})
 
-		tb = Catch[trycatcherrors.AuthError](tb, func(err trycatcherrors.AuthError) {
+		tb = tb.Catch(func(err trycatcherrors.AuthError) {
 			responseCode = http.StatusUnauthorized
 			responseBody = err.ToMap()
 		})
@@ -207,7 +207,7 @@ func TestHTTPServer_RateLimitErrorHandling(t *testing.T) {
 			})
 		})
 
-		tb = Catch[trycatcherrors.RateLimitError](tb, func(err trycatcherrors.RateLimitError) {
+		tb = tb.Catch(func(err trycatcherrors.RateLimitError) {
 			responseCode = http.StatusTooManyRequests
 			responseBody = err.ToMap()
 		})
@@ -274,27 +274,27 @@ func TestHTTPServer_MultipleErrorTypes(t *testing.T) {
 			}
 		})
 
-		tb = Catch[trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+		tb = tb.Catch(func(err trycatcherrors.ValidationError) {
 			responseCode = http.StatusBadRequest
 			responseBody = err.ToMap()
 		})
 
-		tb = Catch[trycatcherrors.AuthError](tb, func(err trycatcherrors.AuthError) {
+		tb = tb.Catch(func(err trycatcherrors.AuthError) {
 			responseCode = http.StatusUnauthorized
 			responseBody = err.ToMap()
 		})
 
-		tb = Catch[trycatcherrors.BusinessLogicError](tb, func(err trycatcherrors.BusinessLogicError) {
+		tb = tb.Catch(func(err trycatcherrors.BusinessLogicError) {
 			responseCode = http.StatusUnprocessableEntity
 			responseBody = err.ToMap()
 		})
 
-		tb = Catch[trycatcherrors.NetworkError](tb, func(err trycatcherrors.NetworkError) {
+		tb = tb.Catch(func(err trycatcherrors.NetworkError) {
 			responseCode = http.StatusBadGateway
 			responseBody = err.ToMap()
 		})
 
-		tb = Catch[trycatcherrors.DatabaseError](tb, func(err trycatcherrors.DatabaseError) {
+		tb = tb.Catch(func(err trycatcherrors.DatabaseError) {
 			responseCode = http.StatusServiceUnavailable
 			responseBody = err.ToMap()
 		})
@@ -372,7 +372,7 @@ func TestFileOperations_WriteWithCleanup(t *testing.T) {
 		}
 	})
 
-	tb = Catch[trycatcherrors.ConfigError](tb, func(err trycatcherrors.ConfigError) {
+	tb = tb.Catch(func(err trycatcherrors.ConfigError) {
 		t.Logf("Config error: %v", err)
 	})
 
@@ -408,7 +408,7 @@ func TestFileOperations_ReadNonExistent(t *testing.T) {
 		}
 	})
 
-	tb = Catch[trycatcherrors.ConfigError](tb, func(err trycatcherrors.ConfigError) {
+	tb = tb.Catch(func(err trycatcherrors.ConfigError) {
 		caughtError = err
 		caught = true
 	})
@@ -455,7 +455,7 @@ func TestFileOperations_CreateDirectoryStructure(t *testing.T) {
 		}
 	})
 
-	tb = Catch[trycatcherrors.ConfigError](tb, func(err trycatcherrors.ConfigError) {
+	tb = tb.Catch(func(err trycatcherrors.ConfigError) {
 		t.Errorf("Config error: %v", err)
 	})
 
@@ -499,7 +499,7 @@ func TestFileOperations_TempFileCleanup(t *testing.T) {
 		panic(trycatcherrors.NewBusinessLogicError("temp_check", "intentional error to test cleanup"))
 	})
 
-	tb = Catch[trycatcherrors.BusinessLogicError](tb, func(err trycatcherrors.BusinessLogicError) {
+	tb = tb.Catch(func(err trycatcherrors.BusinessLogicError) {
 	})
 
 	tb.Finally(func() {
@@ -621,11 +621,11 @@ func TestDatabaseSimulation_CRUDOperations(t *testing.T) {
 		deleted = true
 	})
 
-	tb = Catch[trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+	tb = tb.Catch(func(err trycatcherrors.ValidationError) {
 		t.Errorf("Validation error: %v", err)
 	})
 
-	tb = Catch[trycatcherrors.DatabaseError](tb, func(err trycatcherrors.DatabaseError) {
+	tb = tb.Catch(func(err trycatcherrors.DatabaseError) {
 		t.Errorf("Database error: %v", err)
 	})
 
@@ -660,12 +660,12 @@ func TestDatabaseSimulation_ValidationErrors(t *testing.T) {
 		}
 	})
 
-	tb = Catch[trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+	tb = tb.Catch(func(err trycatcherrors.ValidationError) {
 		caughtValidationError = err
 		caught = true
 	})
 
-	tb = Catch[trycatcherrors.DatabaseError](tb, func(err trycatcherrors.DatabaseError) {
+	tb = tb.Catch(func(err trycatcherrors.DatabaseError) {
 		t.Errorf("Unexpected database error: %v", err)
 	})
 
@@ -690,7 +690,7 @@ func TestDatabaseSimulation_NotFoundErrors(t *testing.T) {
 		}
 	})
 
-	tb = Catch[trycatcherrors.DatabaseError](tb, func(err trycatcherrors.DatabaseError) {
+	tb = tb.Catch(func(err trycatcherrors.DatabaseError) {
 		caughtDatabaseError = err
 		caught = true
 	})
@@ -772,12 +772,12 @@ func (c *UserController) HandleCreateUser(name, email string) (int, map[string]i
 		}
 	})
 
-	tb = Catch[trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+	tb = tb.Catch(func(err trycatcherrors.ValidationError) {
 		responseCode = http.StatusBadRequest
 		responseBody = err.ToMap()
 	})
 
-	tb = Catch[trycatcherrors.DatabaseError](tb, func(err trycatcherrors.DatabaseError) {
+	tb = tb.Catch(func(err trycatcherrors.DatabaseError) {
 		responseCode = http.StatusInternalServerError
 		responseBody = err.ToMap()
 	})
@@ -804,12 +804,12 @@ func (c *UserController) HandleGetUser(id int) (int, map[string]interface{}) {
 		}
 	})
 
-	tb = Catch[trycatcherrors.DatabaseError](tb, func(err trycatcherrors.DatabaseError) {
+	tb = tb.Catch(func(err trycatcherrors.DatabaseError) {
 		responseCode = http.StatusNotFound
 		responseBody = err.ToMap()
 	})
 
-	tb = Catch[trycatcherrors.BusinessLogicError](tb, func(err trycatcherrors.BusinessLogicError) {
+	tb = tb.Catch(func(err trycatcherrors.BusinessLogicError) {
 		responseCode = http.StatusUnprocessableEntity
 		responseBody = err.ToMap()
 	})
@@ -912,12 +912,12 @@ func TestErrorPropagation_ThroughMultipleLayers(t *testing.T) {
 		}
 	})
 
-	tb = Catch[trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+	tb = tb.Catch(func(err trycatcherrors.ValidationError) {
 		propagatedError = err
 		errorType = "ValidationError"
 	})
 
-	tb = Catch[trycatcherrors.DatabaseError](tb, func(err trycatcherrors.DatabaseError) {
+	tb = tb.Catch(func(err trycatcherrors.DatabaseError) {
 		propagatedError = err
 		errorType = "DatabaseError"
 	})
@@ -944,7 +944,7 @@ func TestErrorPropagation_NestedTryCatch(t *testing.T) {
 			panic(trycatcherrors.NewValidationError("inner", "inner error", 1))
 		})
 
-		tbInner = Catch[trycatcherrors.ValidationError](tbInner, func(err trycatcherrors.ValidationError) {
+		tbInner = tbInner.Catch(func(err trycatcherrors.ValidationError) {
 			innerCaught = true
 			panic(trycatcherrors.NewBusinessLogicError("outer", "propagated from inner"))
 		})
@@ -952,7 +952,7 @@ func TestErrorPropagation_NestedTryCatch(t *testing.T) {
 		tbInner.Finally(func() {})
 	})
 
-	tb = Catch[trycatcherrors.BusinessLogicError](tb, func(err trycatcherrors.BusinessLogicError) {
+	tb = tb.Catch(func(err trycatcherrors.BusinessLogicError) {
 		outerCaught = true
 	})
 
@@ -1051,7 +1051,7 @@ func TestConcurrent_DatabaseOperations(t *testing.T) {
 				}
 			})
 
-			tb = Catch[trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+			tb = tb.Catch(func(err trycatcherrors.ValidationError) {
 				mu.Lock()
 				errorCount++
 				mu.Unlock()
@@ -1107,7 +1107,7 @@ func TestTryWithResult_HTTPClient(t *testing.T) {
 		return string(body)
 	})
 
-	tb = CatchWithResult[string, trycatcherrors.NetworkError](tb, func(err trycatcherrors.NetworkError) {
+	tb = tb.Catch(func(err trycatcherrors.NetworkError) {
 		caught = true
 	})
 
@@ -1140,7 +1140,7 @@ func TestTryWithResult_FileReading(t *testing.T) {
 		return string(content)
 	})
 
-	tb = CatchWithResult[string, trycatcherrors.ConfigError](tb, func(err trycatcherrors.ConfigError) {
+	tb = tb.Catch(func(err trycatcherrors.ConfigError) {
 		caughtError = err
 	})
 
@@ -1177,7 +1177,7 @@ func TestTryWithResult_DatabaseQuery(t *testing.T) {
 		return result
 	})
 
-	tb = CatchWithResult[[]*User, trycatcherrors.DatabaseError](tb, func(err trycatcherrors.DatabaseError) {
+	tb = tb.Catch(func(err trycatcherrors.DatabaseError) {
 		caught = true
 	})
 
@@ -1235,12 +1235,12 @@ func TestRealWorld_APIEndpoint(t *testing.T) {
 			}
 		})
 
-		tb = Catch[trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+		tb = tb.Catch(func(err trycatcherrors.ValidationError) {
 			responseCode = http.StatusBadRequest
 			responseBody = err.ToMap()
 		})
 
-		tb = Catch[trycatcherrors.DatabaseError](tb, func(err trycatcherrors.DatabaseError) {
+		tb = tb.Catch(func(err trycatcherrors.DatabaseError) {
 			responseCode = http.StatusInternalServerError
 			responseBody = map[string]interface{}{
 				"type":  "DatabaseError",
@@ -1332,7 +1332,7 @@ func TestRealWorld_BatchProcessing(t *testing.T) {
 			}
 		})
 
-		tb = Catch[trycatcherrors.ValidationError](tb, func(err trycatcherrors.ValidationError) {
+		tb = tb.Catch(func(err trycatcherrors.ValidationError) {
 			mu.Lock()
 			validationErrors = append(validationErrors, err)
 			mu.Unlock()
@@ -1376,7 +1376,7 @@ func TestRealWorld_GracefulShutdown(t *testing.T) {
 		panic(trycatcherrors.NewBusinessLogicError("shutdown", "simulated shutdown signal"))
 	})
 
-	tb = Catch[trycatcherrors.BusinessLogicError](tb, func(err trycatcherrors.BusinessLogicError) {
+	tb = tb.Catch(func(err trycatcherrors.BusinessLogicError) {
 	})
 
 	tb.Finally(func() {

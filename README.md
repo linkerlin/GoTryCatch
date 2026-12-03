@@ -4,27 +4,29 @@
 
 # GoTryCatch
 
-[![Version](https://img.shields.io/badge/version-2.5.0-blue.svg)](https://github.com/linkerlin/gotrycatch)
-[![Go](https://img.shields.io/badge/go-%3E%3D1.21-green.svg)](https://golang.org)
+[![Version](https://img.shields.io/badge/version-3.0.0-blue.svg)](https://github.com/linkerlin/gotrycatch)
+[![Go](https://img.shields.io/badge/go-%3E%3D1.27-green.svg)](https://golang.org)
 
 A type-safe exception handling library based on Go generics that brings try-catch-like capabilities to Go.
 
 ## Features
 
 - 🎯 **Type-safe**: Uses Go generics to ensure type-safe exception handling
-- 🔗 **Partial chaining**: Supports chaining for `CatchAny` and `Finally`
+- 🔗 **Full chaining**: Go 1.27 generic methods keep `Catch` / `CatchAs` on the block, so the whole pipeline reads top to bottom without type arguments
 - 🏷️ **Multiple error types**: Built-in common error types (validation, database, network, business logic, auth, config, rate limit)
 - 📊 **Structured output**: All errors support `ToMap()` and `ToJSON()` for easy parsing by agents/logs
 - 🔍 **Rich context**: Errors include file, line, function, timestamp, and stack trace
 - 🔄 **Cleanup**: `Run` registers `Cleanup` with the call. Classic `Finally` runs only when you call it, and a panicking Catch handler never reaches a later `Finally`
-- 🎁 **TryWithResult**: Support for functions with return values and `OnSuccess`/`OnError`/`OrElse` patterns
+- 🎁 **Result pipelines**: `TryWithResult` supports `Then` / `ThenErr` / `Recover` / `RecoverAs` in addition to `OnSuccess`/`OnError`/`OrElse`
+- 🧰 **Reusable policies**: `Policy` packages a clause set once and runs it from any entry point
+- 🔬 **Request-scoped debugging**: `Scope` keeps debug switches and cleanups out of process-wide state
 - 🐛 **Debug mode**: Optional debug logging for type matching issues
 - 📦 **Zero dependency**: Pure Go implementation, no external dependencies
 - 🚀 **High performance**: Built on Go's panic/recover with minimal overhead
 
 ## Important Note
 
-⚠️ **Chaining limitation**: Due to Go's limitation that methods cannot have generic type parameters, you cannot write `tb.Catch[ErrorType](handler)`. Use the functional form instead: `gotrycatch.Catch[ErrorType](tb, handler)`. `CatchAny` and `Finally` do support chaining.
+**Go 1.27+ required.** Go 1.27 generic methods are what make `tb.Catch(handler)` possible; the v2 functional forms (`Catch[T](tb, handler)`, `CatchWithResult`, `CatchAsWithResult`) are gone in v3. See [Migrating from v2](#migrating-from-v2-to-v3).
 
 ## Semantic Boundaries
 
@@ -33,17 +35,78 @@ Read these before relying on this library in production:
 1. **A panic inside a Catch handler propagates immediately and skips any later `Finally` call**. The chain is plain function calls, not a deferred block. Keep handler bodies non-panicking, or wrap them in their own `Try`.
 2. **A panic inside `Finally` replaces the original error** — same as Go's native `defer`. If `Finally` must run fallible cleanup, guard it with its own recover.
 3. **`Try` does not catch panics from goroutines started inside `fn`**. `recover` only works within the same goroutine; an unhandled panic in a child goroutine still crashes the process.
-4. **`Catch[T]` and `On[E]` are exact type assertions**, not `errors.As`. `panic(&err)` does not match `Catch[Err]` or `On[Err]`. `CatchAs` / `OnAs` / `MapAs` penetrate `fmt.Errorf("...: %w", err)` wrapping, and `E` and `*E` are different targets. `errtypes` constructors return values, so write the value type in the clause. If nothing handles a clause that differs only by pointer depth (including inside `%w` or `errors.Join` chains for `OnAs`/`MapAs`), `Run` returns `*NearMissError` (its `Unwrap` is the original error). `Any` swallows that hint; turn on `SetDebug` to log it.
+4. **`Catch` and `On` are exact type assertions**, not `errors.As`. `panic(&err)` does not match `Catch(func(Err))` or `On(func(Err))`. `CatchAs` / `OnAs` / `MapAs` penetrate `fmt.Errorf("...: %w", err)` wrapping, and `E` and `*E` are different targets. `errtypes` constructors return values, so write the value type in the clause. If nothing handles a clause that differs only by pointer depth (including inside `%w` or `errors.Join` chains for `OnAs`/`MapAs`), `Run` returns `*NearMissError` (its `Unwrap` is the original error). `Any` swallows that hint; turn on `SetDebug` to log it.
 5. **Run cleanups all run**, LIFO, including when one of them panics or a handler panics. A cleanup panic is returned as `Run`'s error and joined with an unhandled business error when both exist. A handler panic propagates after cleanups as `*HandlerPanic`: `Value` is what the handler panicked with, `Original` is the panic it received, `Stack()` holds the handler panic trace, and `Unwrap` reaches the original error (and the cleanup error, when there is one). Panics in a child goroutine are never captured.
 6. **`Finally` re-panics the original value**, so the stack of that panic starts at `Finally`. Call `Err` before `Finally` to read the stack captured at the original panic site. `OrElse` / `OrElseGet` replace any panic with the default, handled or not. Use `Result` or `Run1` when the error must stay visible.
 
 ## Installation
 
 ```bash
-go get github.com/linkerlin/gotrycatch/v2
+go get github.com/linkerlin/gotrycatch/v3
 ```
 
-## The v2 Way: Run
+## The v3 Way: Generic Methods
+
+Go 1.27 lets a method declare its own type parameters, so the chain no longer
+breaks. No explicit type arguments, no `tb =` reassignment, and IDE completion
+sees `Catch` after `tb.`:
+
+```go
+gotrycatch.Try(func() { doWork() }).
+    CatchAs(func(e errtypes.ValidationError) { /* errors.As, unwraps %w */ }).
+    Catch(func(s string) { /* exact type */ }).
+    CatchAny(func(v interface{}) { /* fallback */ }).
+    Finally(func() { /* cleanup */ })
+```
+
+`TryWithResult` gains value transformation and recovery:
+
+```go
+displayName, err := gotrycatch.TryWithResult(func() []byte { return mustRead(path) }).
+    Then(func(raw []byte) User { return mustParseUser(raw) }).
+    Then(func(u User) string { return u.DisplayName }).
+    RecoverAs(func(e errtypes.ConfigError) string { return "guest" }).
+    Result()
+```
+
+- **`Then` / `ThenErr`**: transform `T` into `U`; an unhandled panic short-circuits the rest of the chain. A panic inside the function is captured as the new block's error.
+- **`Recover` / `RecoverAs`**: turn an unhandled panic into a replacement `T`; unlike `Catch`, the value is not thrown away. `Recover` is exact, `RecoverAs` unwraps.
+- **`ErrorAs[E]() (E, bool)`**: one-line extraction with `errors.As` semantics, on both block types.
+- **`ValueAs[T]() (T, bool)`**: exact extraction of a non-error panic value.
+
+### Reusable policies
+
+```go
+var apiPolicy = gotrycatch.NewPolicy().
+    MapAs(func(e errtypes.ValidationError) error { return httpErr(400, e) }).
+    MapAs(func(e errtypes.AuthError) error { return httpErr(401, e) }).
+    MapAs(func(e errtypes.RateLimitError) error { return httpErr(429, e) })
+
+user, err := apiPolicy.Run1(func() User { return loadUser(id) })
+```
+
+A `Policy` is immutable once built: share one across handlers, no per-request
+allocation of the clause slice.
+
+### Request-scoped diagnostics
+
+```go
+scope := gotrycatch.NewScope(
+    gotrycatch.WithDebug(true),
+    gotrycatch.WithLogger(reqLogger), // *slog.Logger
+    gotrycatch.WithCleanup(func() { releaseRequestResources() }),
+)
+
+res, err := scope.Run1(func() Order {
+    cfg := scope.Must(loadConfig())
+    return buildOrder(cfg)
+})
+```
+
+`Scope` never touches the process-wide `SetDebug` flag, so parallel tests and
+per-request traces stay isolated.
+
+## The Run Entry Point
 
 `Run` is the recommended entry point. It is one call, impossible to forget
 cleanup, and results flow through ordinary Go error handling:
@@ -52,8 +115,8 @@ cleanup, and results flow through ordinary Go error handling:
 import (
     "fmt"
 
-    "github.com/linkerlin/gotrycatch/v2"
-    "github.com/linkerlin/gotrycatch/v2/errtypes"
+    "github.com/linkerlin/gotrycatch/v3"
+    "github.com/linkerlin/gotrycatch/v3/errtypes"
 )
 
 func loadUser(id string) error {
@@ -98,9 +161,9 @@ err := gotrycatch.Run(func() { open(path) },
 
 `OnAs(func(e error))` and `On(func(e error))` match every error and mark it handled. Put `OnIs`/`MapIs` before such a clause when only one sentinel should be consumed.
 
-## Quick Start (classic chain API)
+## Quick Start (chain API)
 
-Prefer `Run` above; the classic API remains fully supported:
+`Run` remains the one-call entry point; the chain API is fully supported:
 
 ```go
 package main
@@ -108,21 +171,17 @@ package main
 import (
     "fmt"
 
-    "github.com/linkerlin/gotrycatch/v2"
-    "github.com/linkerlin/gotrycatch/v2/errtypes"
+    "github.com/linkerlin/gotrycatch/v3"
+    "github.com/linkerlin/gotrycatch/v3/errtypes"
 )
 
 func main() {
-    tb := gotrycatch.Try(func() {
+    gotrycatch.Try(func() {
         // Code that may panic
         gotrycatch.Throw(errtypes.NewValidationError("email", "invalid format", 1001))
-    })
-
-    tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
+    }).Catch(func(err errtypes.ValidationError) {
         fmt.Printf("Validation error: %s (field: %s, code: %d)\n", err.Message, err.Field, err.Code)
-    })
-
-    tb.Finally(func() {
+    }).Finally(func() {
         fmt.Println("Cleanup done")
     })
 }
@@ -153,34 +212,33 @@ result := tb.OrElse(0)
 result := tb.OrElseGet(func() int { return computeDefault() })
 ```
 
+For transformation and recovery, use the v3 pipeline methods:
+
+```go
+result, err := gotrycatch.TryWithResult(func() int { return computeValue() }).
+    Then(func(n int) string { return strconv.Itoa(n) }).
+    Recover(func(err errtypes.ConfigError) string { return "default" }).
+    Result()
+```
+
 ### Handling multiple error types
 
 ```go
-tb := gotrycatch.Try(func() {
+gotrycatch.Try(func() {
     processUserData()
-})
-
-tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
+}).Catch(func(err errtypes.ValidationError) {
     fmt.Printf("Validation failed: %s\n", err.Message)
-})
-
-tb = gotrycatch.Catch[errtypes.DatabaseError](tb, func(err errtypes.DatabaseError) {
+}).Catch(func(err errtypes.DatabaseError) {
     fmt.Printf("Database error: %s on table %s\n", err.Operation, err.Table)
-})
-
-tb = gotrycatch.Catch[errtypes.NetworkError](tb, func(err errtypes.NetworkError) {
+}).Catch(func(err errtypes.NetworkError) {
     if err.Timeout {
         fmt.Printf("Network timeout: %s\n", err.URL)
     } else {
         fmt.Printf("Network error %d: %s\n", err.StatusCode, err.URL)
     }
-})
-
-tb = tb.CatchAny(func(err interface{}) {
+}).CatchAny(func(err interface{}) {
     fmt.Printf("Unknown error: %v\n", err)
-})
-
-tb.Finally(func() {
+}).Finally(func() {
     fmt.Println("Processing done")
 })
 ```
@@ -217,12 +275,18 @@ gotrycatch.SetDebug(true)
 ### Structured error output (Agent-friendly)
 
 ```go
-tb := gotrycatch.Catch[errtypes.BusinessLogicError](tb, func(err errtypes.BusinessLogicError) {
+tb := gotrycatch.Try(func() { processOrder() })
+tb.Catch(func(err errtypes.BusinessLogicError) {
     // JSON output for logging/agents
     jsonData, _ := err.ToJSON()
     log.Printf("ERROR: %s", string(jsonData))
     // Output: {"type":"BusinessLogicError","rule":"inventory_check","details":"Out of stock","file":"main.go","line":42,"function":"processOrder","timestamp":"2024-01-15T10:30:00Z","stack":[...]}
 })
+
+// Or pull a typed error out in one line (errors.As semantics)
+if ve, ok := tb.ErrorAs[errtypes.ValidationError](); ok {
+    fmt.Println(ve.Field, ve.Code)
+}
 ```
 
 ### Assertion helpers
@@ -281,9 +345,11 @@ err.Is(target)    // bool - Error matching
 | `Any` | `func Any(handler func(interface{})) Clause` | **v2** Clause: fallback for any panic |
 | `Cleanup` | `func Cleanup(fn func()) Clause` | **v2.2** Always runs, LIFO; a panic here is returned as an error |
 | `Try` | `func Try(fn func()) *TryBlock` | Execute function and capture any panic |
-| `Catch[T]` | `func Catch[T any](tb *TryBlock, handler func(T)) *TryBlock` | Handle panics of exact type T |
-| `CatchAs[E]` | `func CatchAs[E error](tb *TryBlock, handler func(E)) *TryBlock` | **v2** errors.As match. `E` and `*E` are distinct targets |
-| `CatchAny` | `func (tb *TryBlock) CatchAny(handler func(interface{})) *TryBlock` | Handle any unhandled panic |
+| `(*TryBlock).Catch[E]` | `func (tb *TryBlock) Catch[E any](handler func(E)) *TryBlock` | **v3** Handle panics of exact type E; chainable |
+| `(*TryBlock).CatchAs[E]` | `func (tb *TryBlock) CatchAs[E error](handler func(E)) *TryBlock` | **v3** errors.As match. `E` and `*E` are distinct targets |
+| `(*TryBlock).CatchAny` | `func (tb *TryBlock) CatchAny(handler func(interface{})) *TryBlock` | Handle any unhandled panic |
+| `(*TryBlock).ErrorAs[E]` | `func (tb *TryBlock) ErrorAs[E error]() (E, bool)` | **v3** Typed extraction with errors.As semantics |
+| `(*TryBlock).ValueAs[T]` | `func (tb *TryBlock) ValueAs[T any]() (T, bool)` | **v3** Exact extraction of a panic value |
 | `Finally` | `func (tb *TryBlock) Finally(fn func())` | Execute cleanup code |
 
 ### Wrapper Error Types (v2)
@@ -311,15 +377,35 @@ err.Is(target)    // bool - Error matching
 | Function/Method | Signature | Description |
 |-----------------|----------|-------------|
 | `TryWithResult` | `func TryWithResult[T any](fn func() T) *TryBlockWithResult[T]` | Execute function with return value |
-| `CatchWithResult` | `func CatchWithResult[T, E any](tb *TryBlockWithResult[T], handler func(E)) *TryBlockWithResult[T]` | Typed catch for TryWithResult |
-| `CatchAsWithResult` | `func CatchAsWithResult[T any, E error](tb *TryBlockWithResult[T], handler func(E)) *TryBlockWithResult[T]` | **v2** errors.As match for TryWithResult |
-| `CatchAnyWithResult` | `func CatchAnyWithResult[T any](tb *TryBlockWithResult[T], handler func(interface{})) *TryBlockWithResult[T]` | Catch any for TryWithResult |
+| `Catch[E]` | `func (tb *TryBlockWithResult[T]) Catch[E any](handler func(E)) *TryBlockWithResult[T]` | **v3** Typed catch; infers E from the handler |
+| `CatchAs[E]` | `func (tb *TryBlockWithResult[T]) CatchAs[E error](handler func(E)) *TryBlockWithResult[T]` | **v3** errors.As match |
+| `CatchAny` | `func (tb *TryBlockWithResult[T]) CatchAny(handler func(interface{})) *TryBlockWithResult[T]` | Catch any for TryWithResult |
+| `Then[U]` | `func (tb *TryBlockWithResult[T]) Then[U any](fn func(T) U) *TryBlockWithResult[U]` | **v3** Transform the value; short-circuits on an unhandled panic |
+| `ThenErr[U]` | `func (tb *TryBlockWithResult[T]) ThenErr[U any](fn func(T) (U, error)) *TryBlockWithResult[U]` | **v3** Transform with a fallible function |
+| `Recover[E]` | `func (tb *TryBlockWithResult[T]) Recover[E any](fn func(E) T) *TryBlockWithResult[T]` | **v3** Produce a replacement T from an exact-type panic |
+| `RecoverAs[E]` | `func (tb *TryBlockWithResult[T]) RecoverAs[E error](fn func(E) T) *TryBlockWithResult[T]` | **v3** Recover through `%w` wrapping |
+| `ErrorAs[E]` | `func (tb *TryBlockWithResult[T]) ErrorAs[E error]() (E, bool)` | **v3** Typed extraction with errors.As semantics |
 | `GetResult()` | `T` | Get the result value |
 | `OnSuccess` | `func (tb *TryBlockWithResult[T]) OnSuccess(fn func(T)) *TryBlockWithResult[T]` | Callback on success |
 | `OnError` | `func (tb *TryBlockWithResult[T]) OnError(fn func(interface{})) *TryBlockWithResult[T]` | Callback on error |
 | `OrElse` | `func (tb *TryBlockWithResult[T]) OrElse(defaultValue T) T` | Default on any panic, handled or not; the error is discarded |
 | `OrElseGet` | `func (tb *TryBlockWithResult[T]) OrElseGet(supplier func() T) T` | Lazy default on any panic; the error is discarded |
 | `Result` | `func (tb *TryBlockWithResult[T]) Result() (T, error)` | Value plus `Err` for an unhandled panic |
+
+### Policy and Scope (v3)
+
+| Function/Method | Signature | Description |
+|-----------------|----------|-------------|
+| `NewPolicy` | `func NewPolicy(clauses ...Clause) *Policy` | Build a reusable clause set |
+| `(*Policy).On/OnAs/OnIs` | `func (p *Policy) On[E any](handler func(E)) *Policy` (and siblings) | Chainable rule builders |
+| `(*Policy).Map/MapAs/MapIs/Any/Cleanup` | chainable | Same clauses as the package-level constructors |
+| `(*Policy).Run` | `func (p *Policy) Run(fn func()) error` | Execute under the policy |
+| `(*Policy).Run1[T]` | `func (p *Policy) Run1[T any](fn func() T) (T, error)` | Execute with an inferred result type |
+| `NewScope` | `func NewScope(opts ...ScopeOption) *Scope` | Request/test-local diagnostics |
+| `WithDebug` | `func WithDebug(enabled bool) ScopeOption` | Scope-only debug switch |
+| `WithLogger` | `func WithLogger(logger *slog.Logger) ScopeOption` | Scope diagnostic sink |
+| `WithCleanup` | `func WithCleanup(fn func()) ScopeOption` | Runs after every scope Run/Run1 |
+| `(*Scope).Try/TryWithResult/Run/Run1/Must` | generic methods | Scoped variants of the core API |
 
 ### Debug & Assertions
 
@@ -370,29 +456,44 @@ Measured with `go test -run '^$' -bench . -benchmem -benchtime=200ms ./...` (`go
 
 ## Compatibility
 
-- Requires Go 1.21+ (generics; `panic(nil)` detection and `errors.Join` semantics)
+- Requires Go 1.27+ (generic methods; `panic(nil)` detection and `errors.Join` semantics)
 - Fully compatible with the standard library
+- Thread-safe for concurrent use; `Scope` keeps per-request diagnostics isolated
 
-### Migrating to v2 (`/v2` SIV + `errtypes`)
+### Migrating from v2 to v3
 
-1. **Module import path**: from `v2.3.0`, import `github.com/linkerlin/gotrycatch/v2` and `github.com/linkerlin/gotrycatch/v2/errtypes` (Go Semantic Import Versioning for `v2+`).
-2. **`gotrycatch/errors` → `gotrycatch/v2/errtypes`** (renamed to avoid clashing with stdlib `errors`). The `errors` subpackage keeps compiling as a pure alias layer with identical File/Line/Stack attribution. `GetErrorType()` returns `"errtypes.ValidationError"`.
-3. **`CatchWithReturn` removed** — replace with `TryWithResult` + `CatchWithResult`:
+1. **Module path**: import `github.com/linkerlin/gotrycatch/v3` and `github.com/linkerlin/gotrycatch/v3/errtypes`. The v2 line remains available for Go 1.21–1.26.
+2. **Remove explicitly typed package-level calls** — the type is inferred from the handler:
 
 ```go
-// v1
-result, tb := gotrycatch.CatchWithReturn(tb, func(err string) interface{} { ... })
-
 // v2
-tb = gotrycatch.CatchWithResult[int, string](tb, func(err string) { ... })
-result := tb.OrElse(defaultValue)
+tb = gotrycatch.Catch[errtypes.ValidationError](tb, handler)
+tb = gotrycatch.CatchAs[errtypes.DatabaseError](tb, handler)
+
+// v3
+tb.Catch(handler)
+tb.CatchAs(handler)
 ```
 
-4. Everything else from v1 stays: `Try`/`Catch`/`CatchAny`/`Finally`/`TryWithResult` chains behave as in v1.
-- Can coexist with existing error-handling code
-- Thread-safe for concurrent use
+3. **`CatchWithResult` / `CatchAsWithResult` / `CatchAnyWithResult` are gone** — use the methods on `*TryBlockWithResult[T]`:
 
-### Behavior changes & highlights in 2.2 – 2.5
+```go
+// v2
+tb = gotrycatch.CatchWithResult[int, string](tb, handler)
+tb = gotrycatch.CatchAsWithResult[int, errtypes.DatabaseError](tb, handler)
+tb = gotrycatch.CatchAnyWithResult[int](tb, handler)
+
+// v3
+tb.Catch(handler)
+tb.CatchAs(handler)
+tb.CatchAny(handler)
+```
+
+4. **The `errors` compatibility package is removed** — import `errtypes` directly.
+5. **New capabilities**: `Then` / `ThenErr` / `Recover` / `RecoverAs` pipelines, `Policy`, `Scope`, `ErrorAs` / `ValueAs`. See [The v3 Way](#the-v3-way-generic-methods).
+6. `SetDebug` / `SetDebugOutput` still work as process-wide defaults. Prefer `Scope` for request- or test-local control.
+
+### Behavior changes & highlights in 2.2 – 2.5 (v2 line)
 
 1. **`Cleanup` isolation (2.2)**: A panic inside `Cleanup` is returned from `Run` (joined with an unhandled business error when both happen). Every cleanup still runs LIFO.
 2. **`HandlerPanic` & stack (2.2 / 2.3)**: A panic inside a handler propagates as `*HandlerPanic` (`Value`, `Original`, `Cleanup`, `Stack()`). In 2.3, `HandlerPanic.Error()` also reports `Cleanup` when non-nil.
@@ -423,33 +524,28 @@ _ = gotrycatch.Run(func() {
 
 ## FAQ
 
-### Q: Why can't I use full method chaining?
+### Q: Why does v3 require Go 1.27?
 
-A: Because methods cannot have generic type parameters in Go. So this is not supported:
+A: Generic methods. Go 1.27 lets a method declare its own type parameters, so the error type is inferred from the handler and stays on the block:
+
 ```go
-// ❌ Not supported
-tb := gotrycatch.Try(func() { ... }).Catch[ErrorType](handler)
+gotrycatch.Try(func() { ... }).
+    Catch(func(e errtypes.ValidationError) { ... }).
+    Finally(cleanup)
 ```
 
-Use the functional form instead:
-```go
-// ✅ Correct
-tb := gotrycatch.Try(func() { ... })
-tb = gotrycatch.Catch[ErrorType](tb, handler)
-```
-
-But `CatchAny` and `Finally` support chaining:
-```go
-// ✅ Supported
-tb.CatchAny(handler).Finally(cleanup)
-```
+Interfaces still cannot declare generic methods, so `TryBlock`, `TryBlockWithResult[T]`, `Policy` and `Scope` are concrete types by design.
 
 ### Q: How do I debug type matching issues?
 
-A: Enable debug mode:
+A: Enable debug mode globally, or scope it:
 ```go
 gotrycatch.SetDebug(true)
-// Output: [gotrycatch] Catch: type errtypes.ValidationError does not match target type int
+
+// Request-local, no global state:
+scope := gotrycatch.NewScope(gotrycatch.WithDebug(true))
+scope.Try(func() { ... }).Catch(func(e errtypes.ConfigError) {})
+// Output: [gotrycatch] Catch: type errtypes.ValidationError does not match target type errtypes.ConfigError
 // Output: [gotrycatch] Catch: type errtypes.ValidationError matched, calling handler
 ```
 
@@ -467,7 +563,8 @@ See the `cmd/demo` directory for more:
 - TryWithResult patterns
 - Error chains (Unwrap/Is)
 - A real-world multi-catch scenario
-- v2 Run clause-based API (`On`/`OnAs`/`OnIs`/`MapAs`/`MapIs`/`Cleanup`)
+- Run clause-based API (`On`/`OnAs`/`OnIs`/`MapAs`/`MapIs`/`Cleanup`)
+- v3 generic methods, `Then`/`Recover` pipelines, `Policy` and `Scope`
 
 ### Run examples
 
@@ -500,12 +597,14 @@ MIT License
 ## 特性
 
 - 🎯 **类型安全**: 使用 Go 泛型确保异常处理的类型安全
-- 🔗 **部分链式调用**: 支持 `CatchAny` 和 `Finally` 的链式调用
+- 🔗 **完整链式调用**: Go 1.27 泛型方法让 `Catch` / `CatchAs` 留在块上，整条管道自上而下一路点到底，无需写类型实参
 - 🏷️ **七种异常类型**: 内置常用异常类型（验证、数据库、网络、业务逻辑、认证、配置、限流）
 - 📊 **结构化输出**: 所有错误支持 `ToMap()` 和 `ToJSON()`，便于 Agent 解析和日志记录
 - 🔍 **丰富上下文**: 错误自动包含文件名、行号、函数名、时间戳和调用堆栈
 - 🔄 **Cleanup**: `Run` 在同一次调用里注册 `Cleanup`。经典 `Finally` 只有被调用才执行，Catch handler 若先 panic 则轮不到后面的 `Finally`
-- 🎁 **TryWithResult**: 支持带返回值的函数，提供 `OnSuccess`/`OnError`/`OrElse`/`OrElseGet` 模式
+- 🎁 **结果管道**: `TryWithResult` 支持 `Then` / `ThenErr` / `Recover` / `RecoverAs`，以及原有的 `OnSuccess`/`OnError`/`OrElse`
+- 🧰 **可复用策略**: `Policy` 把一组错误映射规则封装一次，任意入口复用
+- 🔬 **请求级调试**: `Scope` 把调试开关与清理逻辑收在请求/测试作用域内，不污染全局
 - 🐛 **调试模式**: 可选的调试日志，帮助排查类型匹配问题
 - ⚡ **断言辅助**: `Assert` 和 `AssertNoError` 简化条件检查
 - 📦 **零依赖**: 纯 Go 实现，无外部依赖
@@ -513,7 +612,7 @@ MIT License
 
 ## 重要说明
 
-⚠️ **链式调用限制**: 由于 Go 语言的限制，方法不能有泛型类型参数，因此不能直接写 `tb.Catch[ErrorType](handler)`。需要使用函数式调用：`gotrycatch.Catch[ErrorType](tb, handler)`。但是 `CatchAny` 和 `Finally` 方法支持链式调用。
+**需要 Go 1.27+。** v3 的 `tb.Catch(handler)` 依赖 Go 1.27 泛型方法；v2 的函数式写法（`Catch[T](tb, handler)`、`CatchWithResult`、`CatchAsWithResult`）在 v3 中已移除。迁移见[从 v2 迁移到 v3](#从-v2-迁移到-v3)。
 
 ## 语义边界
 
@@ -522,26 +621,83 @@ MIT License
 1. **Catch handler 内部发生 panic 会立即向上传播，并跳过之后才调用的 `Finally`**。调用链是普通函数调用而非 defer 块。请保证 handler 本身不 panic，或为其单独包一层 `Try`。
 2. **`Finally` 内部的 panic 会覆盖原始错误**——与 Go 原生 `defer` 语义一致。若 `Finally` 中的清理可能失败，请自行 recover 保护。
 3. **`Try` 不捕获 `fn` 内启动的 goroutine 的 panic**。`recover` 只在同一 goroutine 内有效；子 goroutine 的未处理 panic 仍会崩溃整个进程。
-4. **`Catch[T]` 与 `On[E]` 是精确类型断言，不是 `errors.As`**。`panic(&err)` 匹配不了 `Catch[Err]` 或 `On[Err]`。`CatchAs` / `OnAs` / `MapAs` 能穿透 `fmt.Errorf("...: %w", err)`，但 `E` 和 `*E` 仍是两个目标。`errtypes` 的构造函数返回值类型，子句请写值类型。若一个子句只差指针深度且最终没人处理（`OnAs`/`MapAs` 会穿透 `%w` 与 `errors.Join` 树检查），`Run` 返回 `*NearMissError`（`Unwrap` 是原来的错误）。`Any` 会盖住这条提示；打开 `SetDebug` 可以在日志里看到。
+4. **`Catch` 与 `On` 是精确类型断言，不是 `errors.As`**。`panic(&err)` 匹配不了 `Catch(func(Err))` 或 `On(func(Err))`。`CatchAs` / `OnAs` / `MapAs` 能穿透 `fmt.Errorf("...: %w", err)`，但 `E` 和 `*E` 仍是两个目标。`errtypes` 的构造函数返回值类型，子句请写值类型。若一个子句只差指针深度且最终没人处理（`OnAs`/`MapAs` 会穿透 `%w` 与 `errors.Join` 树检查），`Run` 返回 `*NearMissError`（`Unwrap` 是原来的错误）。`Any` 会盖住这条提示；打开 `SetDebug` 可以在日志里看到。
 5. **`Cleanup` 都会执行**，顺序是 LIFO；其中一个 panic，其余仍会执行。清理 panic 成为 `Run` 的返回错误；若同时还有未处理的业务错误，两者用 `errors.Join` 合在一起。handler 内的 panic 在清理之后继续向外传播，类型是 `*HandlerPanic`：`Value` 是 handler 抛出的值，`Original` 是它接到的那次 panic，`Stack()` 保留 handler panic 现场堆栈，`Unwrap` 能走到原来的 error（清理也失败时一并带上）。子 goroutine 的 panic 捕获不到。
 6. **`Finally` 重抛的是原来的值**，新的栈从 `Finally` 开始。要看捕获现场的栈，先调用 `Err` 再调用 `Finally`。`OrElse` / `OrElseGet` 会用默认值换掉任何 panic，不论是否已经处理。需要看见错误时用 `Result` 或 `Run1`。
 
 ## 安装
 
 ```bash
-go get github.com/linkerlin/gotrycatch/v2
+go get github.com/linkerlin/gotrycatch/v3
 ```
 
-## v2 推荐用法：Run
+## v3 推荐用法：泛型方法
 
-`Run` 是 v2 的推荐入口。一次调用、不可能忘记清理、结果直接进入 Go 惯用的 error 流：
+Go 1.27 允许方法声明自己的类型参数，链式调用不再断裂。无需显式类型实参，无需反复 `tb =` 重赋值，输入 `tb.` 后 IDE 也能补全 `Catch`：
+
+```go
+gotrycatch.Try(func() { doWork() }).
+    CatchAs(func(e errtypes.ValidationError) { /* errors.As，穿透 %w */ }).
+    Catch(func(s string) { /* 精确类型 */ }).
+    CatchAny(func(v interface{}) { /* 兜底 */ }).
+    Finally(func() { /* 清理 */ })
+```
+
+`TryWithResult` 新增值变换与恢复：
+
+```go
+displayName, err := gotrycatch.TryWithResult(func() []byte { return mustRead(path) }).
+    Then(func(raw []byte) User { return mustParseUser(raw) }).
+    Then(func(u User) string { return u.DisplayName }).
+    RecoverAs(func(e errtypes.ConfigError) string { return "guest" }).
+    Result()
+```
+
+- **`Then` / `ThenErr`**：把 `T` 变换成 `U`；未处理的 panic 会让后续链路短路。函数内部 panic 会成为新块的错误。
+- **`Recover` / `RecoverAs`**：把未处理的 panic 变成替代值 `T`；与 `Catch` 不同，结果不会被丢掉。`Recover` 精确匹配，`RecoverAs` 穿透包装链。
+- **`ErrorAs[E]() (E, bool)`**：一行按 `errors.As` 语义取出类型化错误，两种块都支持。
+- **`ValueAs[T]() (T, bool)`**：精确取出非 error 的 panic 值。
+
+### 可复用策略
+
+```go
+var apiPolicy = gotrycatch.NewPolicy().
+    MapAs(func(e errtypes.ValidationError) error { return httpErr(400, e) }).
+    MapAs(func(e errtypes.AuthError) error { return httpErr(401, e) }).
+    MapAs(func(e errtypes.RateLimitError) error { return httpErr(429, e) })
+
+user, err := apiPolicy.Run1(func() User { return loadUser(id) })
+```
+
+`Policy` 构建后只读，可跨 handler 共享，不必每个请求重建子句切片。
+
+### 请求级诊断
+
+```go
+scope := gotrycatch.NewScope(
+    gotrycatch.WithDebug(true),
+    gotrycatch.WithLogger(reqLogger), // *slog.Logger
+    gotrycatch.WithCleanup(func() { releaseRequestResources() }),
+)
+
+res, err := scope.Run1(func() Order {
+    cfg := scope.Must(loadConfig())
+    return buildOrder(cfg)
+})
+```
+
+`Scope` 不会改动进程级 `SetDebug`，并行测试与按请求开启的诊断互不干扰。
+
+## 单语句入口：Run
+
+`Run` 仍然是“一次调用必然执行”的防呆入口，不可能忘记清理，结果直接进入 Go 惯用的 error 流：
 
 ```go
 import (
     "fmt"
 
-    "github.com/linkerlin/gotrycatch/v2"
-    "github.com/linkerlin/gotrycatch/v2/errtypes"
+    "github.com/linkerlin/gotrycatch/v3"
+    "github.com/linkerlin/gotrycatch/v3/errtypes"
 )
 
 func loadUser(id string) error {
@@ -586,9 +742,9 @@ err := gotrycatch.Run(func() { open(path) },
 
 `OnAs(func(e error))` 和 `On(func(e error))` 会匹配每一个 error，并视为已处理。只想消费一个哨兵时，把 `OnIs`/`MapIs` 放在这种宽子句前面。
 
-## 快速开始（经典链式 API）
+## 快速开始（链式 API）
 
-推荐优先使用上面的 `Run`；经典 API 继续完整支持：
+`Run` 仍是单语句入口；链式 API 继续完整支持：
 
 ### 基本用法
 
@@ -598,21 +754,17 @@ package main
 import (
     "fmt"
 
-    "github.com/linkerlin/gotrycatch/v2"
-    "github.com/linkerlin/gotrycatch/v2/errtypes"
+    "github.com/linkerlin/gotrycatch/v3"
+    "github.com/linkerlin/gotrycatch/v3/errtypes"
 )
 
 func main() {
-    tb := gotrycatch.Try(func() {
+    gotrycatch.Try(func() {
         // 可能会 panic 的代码
         gotrycatch.Throw(errtypes.NewValidationError("email", "格式无效", 1001))
-    })
-
-    tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
+    }).Catch(func(err errtypes.ValidationError) {
         fmt.Printf("验证错误: %s (字段: %s, 代码: %d)\n", err.Message, err.Field, err.Code)
-    })
-
-    tb.Finally(func() {
+    }).Finally(func() {
         fmt.Println("清理工作完成")
     })
 }
@@ -643,34 +795,33 @@ result := tb.OrElse(0)
 result := tb.OrElseGet(func() int { return computeDefault() })
 ```
 
+需要变换或恢复时，用 v3 管道方法：
+
+```go
+result, err := gotrycatch.TryWithResult(func() int { return computeValue() }).
+    Then(func(n int) string { return strconv.Itoa(n) }).
+    Recover(func(err errtypes.ConfigError) string { return "default" }).
+    Result()
+```
+
 ### 多种异常类型处理
 
 ```go
-tb := gotrycatch.Try(func() {
+gotrycatch.Try(func() {
     processUserData()
-})
-
-tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
+}).Catch(func(err errtypes.ValidationError) {
     fmt.Printf("验证失败: %s\n", err.Message)
-})
-
-tb = gotrycatch.Catch[errtypes.DatabaseError](tb, func(err errtypes.DatabaseError) {
+}).Catch(func(err errtypes.DatabaseError) {
     fmt.Printf("数据库错误: %s on table %s\n", err.Operation, err.Table)
-})
-
-tb = gotrycatch.Catch[errtypes.NetworkError](tb, func(err errtypes.NetworkError) {
+}).Catch(func(err errtypes.NetworkError) {
     if err.Timeout {
         fmt.Printf("网络超时: %s\n", err.URL)
     } else {
         fmt.Printf("网络错误 %d: %s\n", err.StatusCode, err.URL)
     }
-})
-
-tb = tb.CatchAny(func(err interface{}) {
+}).CatchAny(func(err interface{}) {
     fmt.Printf("未知错误: %v\n", err)
-})
-
-tb.Finally(func() {
+}).Finally(func() {
     fmt.Println("处理完成")
 })
 ```
@@ -707,12 +858,18 @@ gotrycatch.SetDebug(true)
 ### 结构化错误输出（Agent 友好）
 
 ```go
-tb := gotrycatch.Catch[errtypes.BusinessLogicError](tb, func(err errtypes.BusinessLogicError) {
+tb := gotrycatch.Try(func() { processOrder() })
+tb.Catch(func(err errtypes.BusinessLogicError) {
     // JSON 输出便于日志和 Agent 解析
     jsonData, _ := err.ToJSON()
     log.Printf("ERROR: %s", string(jsonData))
     // 输出: {"type":"BusinessLogicError","rule":"inventory_check","details":"库存不足","file":"main.go","line":42,"function":"processOrder","timestamp":"2024-01-15T10:30:00Z","stack":[...]}
 })
+
+// 或者一行按 errors.As 语义取出类型化错误
+if ve, ok := tb.ErrorAs[errtypes.ValidationError](); ok {
+    fmt.Println(ve.Field, ve.Code)
+}
 ```
 
 ### 断言辅助函数
@@ -771,9 +928,11 @@ err.Is(target)    // bool - 错误匹配
 | `Any` | `func Any(handler func(interface{})) Clause` | **v2** 子句：任意 panic 兜底 |
 | `Cleanup` | `func Cleanup(fn func()) Clause` | **v2.2** 总是执行、LIFO；这里的 panic 变成返回的 error |
 | `Try` | `func Try(fn func()) *TryBlock` | 执行函数并捕获 panic |
-| `Catch[T]` | `func Catch[T any](tb *TryBlock, handler func(T)) *TryBlock` | 处理精确类型 T 的异常 |
-| `CatchAs[E]` | `func CatchAs[E error](tb *TryBlock, handler func(E)) *TryBlock` | **v2** errors.As 匹配。`E` 与 `*E` 是不同目标 |
-| `CatchAny` | `func (tb *TryBlock) CatchAny(handler func(interface{})) *TryBlock` | 处理任何未处理的异常 |
+| `(*TryBlock).Catch[E]` | `func (tb *TryBlock) Catch[E any](handler func(E)) *TryBlock` | **v3** 处理精确类型 E 的异常；可链式调用，类型自动推导 |
+| `(*TryBlock).CatchAs[E]` | `func (tb *TryBlock) CatchAs[E error](handler func(E)) *TryBlock` | **v3** errors.As 匹配。`E` 与 `*E` 是不同目标 |
+| `(*TryBlock).CatchAny` | `func (tb *TryBlock) CatchAny(handler func(interface{})) *TryBlock` | 处理任何未处理的异常 |
+| `(*TryBlock).ErrorAs[E]` | `func (tb *TryBlock) ErrorAs[E error]() (E, bool)` | **v3** 按 errors.As 语义一行提取类型化错误 |
+| `(*TryBlock).ValueAs[T]` | `func (tb *TryBlock) ValueAs[T any]() (T, bool)` | **v3** 精确提取 panic 值 |
 | `Finally` | `func (tb *TryBlock) Finally(fn func())` | 执行清理代码 |
 
 ### 包装错误类型（v2）
@@ -801,15 +960,35 @@ err.Is(target)    // bool - 错误匹配
 | 函数/方法 | 签名 | 说明 |
 |-----------|------|------|
 | `TryWithResult` | `func TryWithResult[T any](fn func() T) *TryBlockWithResult[T]` | 执行带返回值的函数 |
-| `CatchWithResult` | `func CatchWithResult[T, E any](tb *TryBlockWithResult[T], handler func(E)) *TryBlockWithResult[T]` | TryWithResult 的类型捕获 |
-| `CatchAsWithResult` | `func CatchAsWithResult[T any, E error](tb *TryBlockWithResult[T], handler func(E)) *TryBlockWithResult[T]` | **v2** TryWithResult 的 errors.As 捕获 |
-| `CatchAnyWithResult` | `func CatchAnyWithResult[T any](tb *TryBlockWithResult[T], handler func(interface{})) *TryBlockWithResult[T]` | TryWithResult 的任意捕获 |
+| `Catch[E]` | `func (tb *TryBlockWithResult[T]) Catch[E any](handler func(E)) *TryBlockWithResult[T]` | **v3** 类型捕获；E 从 handler 推导 |
+| `CatchAs[E]` | `func (tb *TryBlockWithResult[T]) CatchAs[E error](handler func(E)) *TryBlockWithResult[T]` | **v3** errors.As 捕获 |
+| `CatchAny` | `func (tb *TryBlockWithResult[T]) CatchAny(handler func(interface{})) *TryBlockWithResult[T]` | 任意捕获 |
+| `Then[U]` | `func (tb *TryBlockWithResult[T]) Then[U any](fn func(T) U) *TryBlockWithResult[U]` | **v3** 变换结果；未处理 panic 短路 |
+| `ThenErr[U]` | `func (tb *TryBlockWithResult[T]) ThenErr[U any](fn func(T) (U, error)) *TryBlockWithResult[U]` | **v3** 可失败的结果变换 |
+| `Recover[E]` | `func (tb *TryBlockWithResult[T]) Recover[E any](fn func(E) T) *TryBlockWithResult[T]` | **v3** 从精确类型 panic 产生替代值 |
+| `RecoverAs[E]` | `func (tb *TryBlockWithResult[T]) RecoverAs[E error](fn func(E) T) *TryBlockWithResult[T]` | **v3** 穿透 `%w` 的恢复 |
+| `ErrorAs[E]` | `func (tb *TryBlockWithResult[T]) ErrorAs[E error]() (E, bool)` | **v3** 按 errors.As 语义提取类型化错误 |
 | `GetResult()` | `T` | 获取结果值 |
 | `OnSuccess` | `func (tb *TryBlockWithResult[T]) OnSuccess(fn func(T)) *TryBlockWithResult[T]` | 成功时回调 |
 | `OnError` | `func (tb *TryBlockWithResult[T]) OnError(fn func(interface{})) *TryBlockWithResult[T]` | 错误时回调 |
 | `OrElse` | `func (tb *TryBlockWithResult[T]) OrElse(defaultValue T) T` | 任何 panic 都换成默认值（含未处理的）；错误被丢弃 |
 | `OrElseGet` | `func (tb *TryBlockWithResult[T]) OrElseGet(supplier func() T) T` | 任何 panic 都延迟计算默认值；错误被丢弃 |
 | `Result` | `func (tb *TryBlockWithResult[T]) Result() (T, error)` | 返回值和错误；未处理 panic 经 `Err` 返回 |
+
+### Policy 与 Scope（v3）
+
+| 函数/方法 | 签名 | 说明 |
+|-----------|------|------|
+| `NewPolicy` | `func NewPolicy(clauses ...Clause) *Policy` | 构建可复用子句集 |
+| `(*Policy).On/OnAs/OnIs` | 泛型方法，可链式 | 规则构建器 |
+| `(*Policy).Map/MapAs/MapIs/Any/Cleanup` | 可链式 | 与包级子句构造器同名同义 |
+| `(*Policy).Run` | `func (p *Policy) Run(fn func()) error` | 在策略下执行 |
+| `(*Policy).Run1[T]` | `func (p *Policy) Run1[T any](fn func() T) (T, error)` | 执行并推导返回类型 |
+| `NewScope` | `func NewScope(opts ...ScopeOption) *Scope` | 请求/测试局部诊断 |
+| `WithDebug` | `func WithDebug(enabled bool) ScopeOption` | 只影响该 Scope 的调试开关 |
+| `WithLogger` | `func WithLogger(logger *slog.Logger) ScopeOption` | 诊断日志输出 |
+| `WithCleanup` | `func WithCleanup(fn func()) ScopeOption` | 每次 scope Run/Run1 后执行 |
+| `(*Scope).Try/TryWithResult/Run/Run1/Must` | 泛型方法 | 核心 API 的作用域版本 |
 
 ### 调试与断言
 
@@ -860,29 +1039,44 @@ err.Is(target)    // bool - 错误匹配
 
 ## 兼容性
 
-- 需要 Go 1.21+（泛型；`panic(nil)` 检测与 `errors.Join` 语义）
+- 需要 Go 1.27+（泛型方法；`panic(nil)` 检测与 `errors.Join` 语义）
 - 与标准库完全兼容
+- 并发安全；`Scope` 保证请求级诊断互不干扰
 
-### 迁移到 v2（`/v2` SIV + `errtypes`）
+### 从 v2 迁移到 v3
 
-1. **模块导入路径**：自 `v2.3.0` 起请导入 `github.com/linkerlin/gotrycatch/v2` 与 `github.com/linkerlin/gotrycatch/v2/errtypes`（遵循 Go `v2+` 语义导入版本规范）。
-2. **`gotrycatch/errors` → `gotrycatch/v2/errtypes`**（改名以避免与标准库 `errors` 冲突）。旧的 `errors` 子包仍是纯别名层，File/Line/Stack 归因不变。`GetErrorType()` 输出为 `"errtypes.ValidationError"`。
-3. **`CatchWithReturn` 已移除**——用 `TryWithResult` + `CatchWithResult` 替代：
+1. **模块路径**：导入 `github.com/linkerlin/gotrycatch/v3` 与 `github.com/linkerlin/gotrycatch/v3/errtypes`。Go 1.21–1.26 用户继续使用 v2。
+2. **删除显式类型实参**——类型从 handler 推导：
 
 ```go
-// v1
-result, tb := gotrycatch.CatchWithReturn(tb, func(err string) interface{} { ... })
-
 // v2
-tb = gotrycatch.CatchWithResult[int, string](tb, func(err string) { ... })
-result := tb.OrElse(defaultValue)
+tb = gotrycatch.Catch[errtypes.ValidationError](tb, handler)
+tb = gotrycatch.CatchAs[errtypes.DatabaseError](tb, handler)
+
+// v3
+tb.Catch(handler)
+tb.CatchAs(handler)
 ```
 
-4. v1 的其余部分保持不变：`Try`/`Catch`/`CatchAny`/`Finally`/`TryWithResult` 链式行为与 v1 一致。
-- 可以与现有的错误处理代码共存
-- 支持并发安全使用
+3. **`CatchWithResult` / `CatchAsWithResult` / `CatchAnyWithResult` 已移除**——改用 `*TryBlockWithResult[T]` 上的方法：
 
-### 2.2 – 2.5 的行为变化与特性增强
+```go
+// v2
+tb = gotrycatch.CatchWithResult[int, string](tb, handler)
+tb = gotrycatch.CatchAsWithResult[int, errtypes.DatabaseError](tb, handler)
+tb = gotrycatch.CatchAnyWithResult[int](tb, handler)
+
+// v3
+tb.Catch(handler)
+tb.CatchAs(handler)
+tb.CatchAny(handler)
+```
+
+4. **`errors` 兼容包已删除**——直接导入 `errtypes`。
+5. **新增能力**：`Then` / `ThenErr` / `Recover` / `RecoverAs` 管道、`Policy`、`Scope`、`ErrorAs` / `ValueAs`。见 [v3 推荐用法](#v3-推荐用法泛型方法)。
+6. `SetDebug` / `SetDebugOutput` 仍是进程级默认开关；请求或测试作用域优先用 `Scope`。
+
+### 2.2 – 2.5 的行为变化与特性增强（v2 系列）
 
 1. **`Cleanup` 隔离（2.2）**：`Cleanup` 里的 panic 从 `Run` 返回（若同时有未处理的业务错误，用 `errors.Join` 合在一起）。其余 Cleanup 仍按 LIFO 执行。
 2. **`HandlerPanic` 与堆栈（2.2 / 2.3）**：handler 里的 panic 以 `*HandlerPanic` 向外传播（`Value`、`Original`、`Cleanup`、`Stack()`）。自 2.3 起，若同时存在清理失败，`HandlerPanic.Error()` 也会一并输出清理错误。
@@ -913,36 +1107,28 @@ _ = gotrycatch.Run(func() {
 
 ## 常见问题 (FAQ)
 
-### Q: 为什么不能使用完全的链式调用？
+### Q: 为什么 v3 需要 Go 1.27？
 
-A: 由于 Go 语言的限制，方法不能有泛型类型参数。因此不能写：
-
-```go
-// ❌ 这样写是不支持的
-tb := gotrycatch.Try(func() { ... }).Catch[ErrorType](handler)
-```
-
-只能使用函数式调用：
+A: 因为泛型方法。Go 1.27 允许方法声明自己的类型参数，错误类型从 handler 推导，并留在块上：
 
 ```go
-// ✅ 正确的写法
-tb := gotrycatch.Try(func() { ... })
-tb = gotrycatch.Catch[ErrorType](tb, handler)
+gotrycatch.Try(func() { ... }).
+    Catch(func(e errtypes.ValidationError) { ... }).
+    Finally(cleanup)
 ```
 
-但是 `CatchAny` 和 `Finally` 方法支持链式调用：
-
-```go
-// ✅ 这样是可以的
-tb.CatchAny(handler).Finally(cleanup)
-```
+接口仍不能声明泛型方法，所以 `TryBlock`、`TryBlockWithResult[T]`、`Policy`、`Scope` 都设计为具象类型。
 
 ### Q: 如何调试类型匹配问题？
 
-A: 开启调试模式：
+A: 可以全局开启，也可以按请求开启：
 ```go
 gotrycatch.SetDebug(true)
-// 输出: [gotrycatch] Catch: type errtypes.ValidationError does not match target type int
+
+// 请求级，不动全局状态：
+scope := gotrycatch.NewScope(gotrycatch.WithDebug(true))
+scope.Try(func() { ... }).Catch(func(e errtypes.ConfigError) {})
+// 输出: [gotrycatch] Catch: type errtypes.ValidationError does not match target type errtypes.ConfigError
 // 输出: [gotrycatch] Catch: type errtypes.ValidationError matched, calling handler
 ```
 
@@ -959,7 +1145,8 @@ A: 使用 `Run`/`Run1` 时，未处理的错误会直接作为 `error` 返回（
 - TryWithResult 模式
 - 错误链（Unwrap/Is）
 - 真实场景多 Catch 示例
-- v2 Run 子句式 API（`On`/`OnAs`/`OnIs`/`MapAs`/`MapIs`/`Cleanup`）
+- Run 子句式 API（`On`/`OnAs`/`OnIs`/`MapAs`/`MapIs`/`Cleanup`）
+- v3 泛型方法、`Then`/`Recover` 管道、`Policy` 与 `Scope`
 
 ### 运行示例
 

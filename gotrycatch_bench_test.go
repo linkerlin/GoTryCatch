@@ -56,7 +56,7 @@ func BenchmarkTry_WithPanicAndCatch(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		tb := Try(func() { panic("bench error") })
-		tb = Catch[string](tb, func(err string) {})
+		tb = tb.Catch(func(err string) {})
 		_ = tb
 	}
 }
@@ -117,7 +117,7 @@ func BenchmarkTry_WithErrorPanicAndCatch(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		tb := Try(func() { panic(benchErr) })
-		tb = Catch[error](tb, func(err error) {})
+		tb = tb.Catch(func(err error) {})
 		_ = tb
 	}
 }

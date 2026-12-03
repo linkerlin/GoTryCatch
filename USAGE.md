@@ -1,6 +1,6 @@
 # GoTryCatch 使用示例
 
-## 快速开始（v2 推荐：Run）
+## 快速开始（单语句入口：Run）
 
 ```go
 package main
@@ -8,8 +8,8 @@ package main
 import (
     "fmt"
 
-    "github.com/linkerlin/gotrycatch/v2"
-    "github.com/linkerlin/gotrycatch/v2/errtypes"
+    "github.com/linkerlin/gotrycatch/v3"
+    "github.com/linkerlin/gotrycatch/v3/errtypes"
 )
 
 func main() {
@@ -95,30 +95,74 @@ defer func() {
 }()
 ```
 
-## 经典链式 API（v1 兼容）
+## 经典链式 API（v3 泛型方法）
 
 ```go
-// 基本 Try/Catch/Finally
-tb := gotrycatch.Try(func() {
+// 一路点到底：错误类型从 handler 推导，无需类型实参
+gotrycatch.Try(func() {
     gotrycatch.Throw(errtypes.NewValidationError("email", "invalid format", 1001))
-})
-
-tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
+}).Catch(func(err errtypes.ValidationError) {
     fmt.Printf("Validation error: %s (field: %s, code: %d)\n", err.Message, err.Field, err.Code)
-})
-
-tb = gotrycatch.CatchAs[errtypes.DatabaseError](tb, func(err errtypes.DatabaseError) {
+}).CatchAs(func(err errtypes.DatabaseError) {
     // errors.As 语义：穿透 %w 包装
-})
-
-tb = tb.CatchAny(func(v interface{}) {
+}).CatchAny(func(v interface{}) {
     fmt.Println("Unexpected:", v)
-})
-
-tb.Finally(func() {
+}).Finally(func() {
     fmt.Println("Cleanup done")
 })
 ```
+
+### 结果管道：Then / Recover
+
+```go
+name, err := gotrycatch.TryWithResult(func() []byte { return mustRead(path) }).
+    Then(func(raw []byte) User { return mustParseUser(raw) }).
+    Then(func(u User) string { return u.DisplayName }).
+    RecoverAs(func(e errtypes.ConfigError) string { return "guest" }).
+    Result()
+```
+
+`Then` 在未处理 panic 时短路；`Recover` / `RecoverAs` 产生替代值并把错误标记为已处理。
+
+### 一行提取类型化错误
+
+```go
+tb := gotrycatch.Try(func() { load() })
+if ve, ok := tb.ErrorAs[errtypes.ValidationError](); ok {
+    fmt.Println(ve.Field, ve.Code)
+}
+if v, ok := tb.ValueAs[string](); ok {
+    fmt.Println("string panic:", v)
+}
+```
+
+## 可复用策略：Policy
+
+```go
+var apiPolicy = gotrycatch.NewPolicy().
+    MapAs(func(e errtypes.ValidationError) error { return httpErr(400, e) }).
+    MapAs(func(e errtypes.AuthError) error { return httpErr(401, e) }).
+    MapAs(func(e errtypes.RateLimitError) error { return httpErr(429, e) })
+
+user, err := apiPolicy.Run1(func() User { return loadUser(id) })
+```
+
+## 请求级诊断：Scope
+
+```go
+scope := gotrycatch.NewScope(
+    gotrycatch.WithDebug(true),
+    gotrycatch.WithLogger(reqLogger), // *slog.Logger
+    gotrycatch.WithCleanup(func() { releaseRequestResources() }),
+)
+
+res, err := scope.Run1(func() Order {
+    cfg := scope.Must(loadConfig())
+    return buildOrder(cfg)
+})
+```
+
+`Scope` 不会改动进程级 `SetDebug`，并行测试和按请求诊断互不影响。
 
 ## panic 到 error 的桥接
 
@@ -165,20 +209,14 @@ v, err := gotrycatch.TryWithResult(func() int {
 ## 多种异常类型处理
 
 ```go
-tb := gotrycatch.Try(func() {
+gotrycatch.Try(func() {
     validateUser("", "test@example.com", 25)
     accessDatabase("delete_all")
-})
-
-tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
+}).Catch(func(err errtypes.ValidationError) {
     fmt.Printf("Validation: %s\n", err.Message)
-})
-
-tb = gotrycatch.Catch[errtypes.DatabaseError](tb, func(err errtypes.DatabaseError) {
+}).Catch(func(err errtypes.DatabaseError) {
     fmt.Printf("Database: %s on %s\n", err.Operation, err.Table)
-})
-
-tb = tb.CatchAny(func(v interface{}) {
+}).CatchAny(func(v interface{}) {
     fmt.Printf("Unexpected: %v\n", v)
 })
 ```
@@ -245,8 +283,7 @@ v, err := gotrycatch.Run1(func() int {
 | `AuthError` | `NewAuthError(operation, user, reason)` |
 | `RateLimitError` | `NewRateLimitError(resource, limit, current, retryAfter)` |
 
-> v2 起包名改为 `errtypes`（避免与标准库 `errors` 冲突），模块路径自 v2.3 起使用 `github.com/linkerlin/gotrycatch/v2`。旧的
-> `errors` 兼容子包仍是纯别名层，可继续编译，但新代码请使用 `errtypes`。
+> 包名为 `errtypes`（避免与标准库 `errors` 冲突），v3 的模块路径为 `github.com/linkerlin/gotrycatch/v3`。v3 已删除 `errors` 兼容子包，请直接使用 `errtypes`。
 
 ## 自定义错误类型
 
@@ -276,12 +313,12 @@ func NewPaymentError(orderID string) PaymentError {
 
 `errtypes.NewBase()` 自动捕获调用方位置与堆栈（指向 `NewPaymentError` 的调用行）。`ToMap` 从 `BaseMap()` 取公共键：`file`、`line`、`function`、`timestamp`、`stack`。`stack` 与 `file` 是绝对路径，写入日志前自行裁剪。
 
-`errors.Is` 的匹配键（均拒绝空/零值匹配）：`ValidationError` 比非零 `Code`（`Code == 0` 永不匹配，也不比较 Field）；`DatabaseError` 比非空 `Operation` + `Table`；`NetworkError` 比非空 `URL` + `Timeout` + `StatusCode`（同一 URL 的 404 与 500 不是同一个错误）；`BusinessLogicError` 比非空 `Rule`；`ConfigError` 比非空 `Key`；`AuthError` 比非空 `Operation`；`RateLimitError` 比非空 `Resource`。值目标和指针目标都可以。兼容子包 `errors` 上的 `NewBase` 与 `BaseMap` 可用，归因与直接调用 `errtypes` 一致。
+`errors.Is` 的匹配键（均拒绝空/零值匹配）：`ValidationError` 比非零 `Code`（`Code == 0` 永不匹配，也不比较 Field）；`DatabaseError` 比非空 `Operation` + `Table`；`NetworkError` 比非空 `URL` + `Timeout` + `StatusCode`（同一 URL 的 404 与 500 不是同一个错误）；`BusinessLogicError` 比非空 `Rule`；`ConfigError` 比非空 `Key`；`AuthError` 比非空 `Operation`；`RateLimitError` 比非空 `Resource`。值目标和指针目标都可以。
 
 ## 运行示例
 
 ```bash
-# 演示程序（11个Demo：基本用法/错误信息/结构化输出/TryWithResult/调试模式/断言/状态查询/错误链/真实场景/v2 Run）
+# 演示程序（12个Demo：基本用法/错误信息/结构化输出/TryWithResult/调试模式/断言/状态查询/错误链/真实场景/Run/泛型方法与 Policy/Scope）
 go run ./cmd/demo
 
 # 运行测试
@@ -299,4 +336,4 @@ go test -race ./...
 - 同一 `TryBlock` 上多次 `Catch`：按声明顺序匹配，第一个命中者处理，后续跳过
 - `Finally` 中 panic 会覆盖原始错误（与 Go 原生 defer 一致）
 - `Try`/`Run` 不捕获子 goroutine 的 panic（recover 是 goroutine 局部的）
-- `Catch[T]` 是精确类型断言；穿透 `%w` 包装请用 `CatchAs`/`OnAs`
+- `Catch` 是精确类型断言；穿透 `%w` 包装请用 `CatchAs`/`OnAs`

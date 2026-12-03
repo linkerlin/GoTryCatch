@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/linkerlin/gotrycatch/v2"
-	"github.com/linkerlin/gotrycatch/v2/errtypes"
+	"github.com/linkerlin/gotrycatch/v3"
+	"github.com/linkerlin/gotrycatch/v3/errtypes"
 )
 
 // ============= 模拟业务函数 =============
@@ -89,7 +89,7 @@ func demo1_BasicUsage() {
 		fmt.Printf("✓ 检测到错误: %s\n", tb.GetErrorType())
 	}
 
-	tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
+	tb = tb.Catch(func(err errtypes.ValidationError) {
 		fmt.Printf("✓ Caught ValidationError: %s\n", err.Message)
 		fmt.Printf("  Field: %s, Code: %d\n", err.Field, err.Code)
 		// 新增：显示调用位置
@@ -109,7 +109,7 @@ func demo2_ErrorInfo() {
 		validateUser("", "test@example.com", 25)
 	})
 
-	tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
+	tb = tb.Catch(func(err errtypes.ValidationError) {
 		fmt.Printf("✓ 错误详情:\n")
 		fmt.Printf("  类型: %T\n", err)
 		fmt.Printf("  字段: %s\n", err.Field)
@@ -133,7 +133,7 @@ func demo3_StructuredOutput() {
 		accessDatabase("delete_all")
 	})
 
-	tb = gotrycatch.Catch[errtypes.DatabaseError](tb, func(err errtypes.DatabaseError) {
+	tb = tb.Catch(func(err errtypes.DatabaseError) {
 		// 使用 ToMap 获取结构化数据
 		m := err.ToMap()
 		fmt.Printf("✓ ToMap 输出:\n")
@@ -171,7 +171,7 @@ func demo4_TryWithResult() {
 		return parseNumber("invalid")
 	})
 
-	tb2 = gotrycatch.CatchWithResult[int, string](tb2, func(err string) {
+	tb2 = tb2.Catch(func(err string) {
 		fmt.Printf("✓ 捕获错误: %s\n", err)
 	})
 
@@ -195,7 +195,7 @@ func demo5_NewErrorTypes() {
 	tb := gotrycatch.Try(func() {
 		loadConfig("invalid_key")
 	})
-	tb = gotrycatch.Catch[errtypes.ConfigError](tb, func(err errtypes.ConfigError) {
+	tb = tb.Catch(func(err errtypes.ConfigError) {
 		fmt.Printf("✓ ConfigError: key=%s, reason=%s\n", err.Key, err.Reason)
 	})
 	tb.Finally(func() {})
@@ -205,7 +205,7 @@ func demo5_NewErrorTypes() {
 	tb = gotrycatch.Try(func() {
 		authenticate("admin", "wrong_password")
 	})
-	tb = gotrycatch.Catch[errtypes.AuthError](tb, func(err errtypes.AuthError) {
+	tb = tb.Catch(func(err errtypes.AuthError) {
 		fmt.Printf("✓ AuthError: operation=%s, user=%s, reason=%s\n", err.Operation, err.User, err.Reason)
 	})
 	tb.Finally(func() {})
@@ -215,7 +215,7 @@ func demo5_NewErrorTypes() {
 	tb = gotrycatch.Try(func() {
 		checkRateLimit("/api/data", 150)
 	})
-	tb = gotrycatch.Catch[errtypes.RateLimitError](tb, func(err errtypes.RateLimitError) {
+	tb = tb.Catch(func(err errtypes.RateLimitError) {
 		fmt.Printf("✓ RateLimitError: resource=%s, limit=%d, current=%d, retryAfter=%ds\n",
 			err.Resource, err.Limit, err.Current, err.RetryAfter)
 	})
@@ -233,11 +233,11 @@ func demo6_DebugMode() {
 		validateUser("", "test@example.com", 25)
 	})
 
-	tb = gotrycatch.Catch[int](tb, func(err int) {
+	tb = tb.Catch(func(err int) {
 		fmt.Printf("不会执行，类型不匹配\n")
 	})
 
-	tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
+	tb = tb.Catch(func(err errtypes.ValidationError) {
 		fmt.Printf("✓ 捕获到 ValidationError\n")
 	})
 
@@ -259,7 +259,7 @@ func demo7_AssertHelpers() {
 		gotrycatch.Assert(value != "", errtypes.NewValidationError("value", "cannot be empty", 2001))
 		fmt.Println("这行不会执行")
 	})
-	tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
+	tb = tb.Catch(func(err errtypes.ValidationError) {
 		fmt.Printf("✓ Assert 触发错误: %s\n", err.Message)
 	})
 	tb.Finally(func() {})
@@ -270,7 +270,7 @@ func demo7_AssertHelpers() {
 		_, err := json.Marshal(make(chan int))
 		gotrycatch.AssertNoError(err, "JSON marshal failed")
 	})
-	tb = gotrycatch.Catch[error](tb, func(err error) {
+	tb = tb.Catch(func(err error) {
 		fmt.Printf("✓ AssertNoError 触发错误: %v\n", err)
 	})
 	tb.Finally(func() {})
@@ -293,7 +293,7 @@ func demo8_TryBlockState() {
 	fmt.Printf("String: %s\n", tb2.String())
 
 	// 有错误已处理
-	tb2 = gotrycatch.Catch[string](tb2, func(err string) {})
+	tb2 = tb2.Catch(func(err string) {})
 	fmt.Printf("\n有错误已处理: HasError=%v, IsHandled=%v\n", tb2.HasError(), tb2.IsHandled())
 }
 
@@ -347,19 +347,19 @@ func demo10_RealWorldExample() {
 			fmt.Printf("  ✓ Order processed successfully for user: %s\n", userID)
 		})
 
-		tb = gotrycatch.Catch[errtypes.ValidationError](tb, func(err errtypes.ValidationError) {
+		tb = tb.Catch(func(err errtypes.ValidationError) {
 			fmt.Printf("  ❌ Input validation failed: %s (code: %d)\n", err.Message, err.Code)
 		})
 
-		tb = gotrycatch.Catch[errtypes.DatabaseError](tb, func(err errtypes.DatabaseError) {
+		tb = tb.Catch(func(err errtypes.DatabaseError) {
 			fmt.Printf("  ❌ Database operation failed: %s on %s\n", err.Operation, err.Table)
 		})
 
-		tb = gotrycatch.Catch[errtypes.NetworkError](tb, func(err errtypes.NetworkError) {
+		tb = tb.Catch(func(err errtypes.NetworkError) {
 			fmt.Printf("  ❌ External service error: %d from %s\n", err.StatusCode, err.URL)
 		})
 
-		tb = gotrycatch.Catch[errtypes.BusinessLogicError](tb, func(err errtypes.BusinessLogicError) {
+		tb = tb.Catch(func(err errtypes.BusinessLogicError) {
 			fmt.Printf("  ❌ Business rule violation: %s\n", err.Details)
 		})
 
@@ -391,9 +391,9 @@ func demo10_RealWorldExample() {
 	}
 }
 
-// demo11_v2RunAPI 演示 v2 的 Run 子句式 API：Go 惯用法（error 返回值 + errors.As 穿透 + Cleanup 总是执行）
-func demo11_v2RunAPI() {
-	fmt.Println("\n=== Demo 11: v2 Run 子句式 API（Go 惯用法）===")
+// demo11_RunAPI 演示 Run 子句式 API：Go 惯用法（error 返回值 + errors.As 穿透 + Cleanup 总是执行）
+func demo11_RunAPI() {
+	fmt.Println("\n=== Demo 11: Run 子句式 API（Go 惯用法）===")
 
 	// 1. 基本形态：if err != nil
 	err := gotrycatch.Run(func() {
@@ -473,8 +473,61 @@ func demo11_v2RunAPI() {
 	}
 }
 
+// demo12_v3GenericMethods 演示 Go 1.27 泛型方法带来的完整链式调用、结果管道、Policy 与 Scope
+func demo12_v3GenericMethods() {
+	fmt.Println("\n=== Demo 12: v3 泛型方法 / Then / Policy / Scope ===")
+
+	// 1. 完整链式：错误类型从 handler 推导，不再打断链条
+	gotrycatch.Try(func() {
+		gotrycatch.Throw(errtypes.NewValidationError("email", "invalid", 1001))
+	}).CatchAs(func(e errtypes.ValidationError) {
+		fmt.Printf("✓ CatchAs: field=%s code=%d\n", e.Field, e.Code)
+	}).CatchAny(func(v interface{}) {
+		fmt.Printf("兜底: %v\n", v)
+	}).Finally(func() {
+		fmt.Println("✓ Finally 执行")
+	})
+
+	// 2. 结果管道：未处理 panic 短路，RecoverAs 给出替代值
+	name, err := gotrycatch.TryWithResult(func() []byte {
+		gotrycatch.Throw(errtypes.NewConfigError("name", "missing", "not found"))
+		return nil
+	}).Then(func(raw []byte) int { return len(raw) }).
+		Then(func(n int) string { return fmt.Sprintf("len=%d", n) }).
+		RecoverAs(func(e errtypes.ConfigError) string { return "guest" }).
+		Result()
+	fmt.Printf("✓ Then/RecoverAs: name=%q err=%v\n", name, err)
+
+	// 3. ErrorAs 一行按 errors.As 提取
+	tb := gotrycatch.Try(func() {
+		gotrycatch.Throw(fmt.Errorf("wrap: %w", errtypes.NewAuthError("login", "alice", "bad password")))
+	})
+	if auth, ok := tb.ErrorAs[errtypes.AuthError](); ok {
+		fmt.Printf("✓ ErrorAs: user=%s reason=%s\n", auth.User, auth.Reason)
+	}
+
+	// 4. Policy：映射规则定义一次，多个入口复用
+	apiPolicy := gotrycatch.NewPolicy().
+		MapAs(func(e errtypes.ValidationError) error { return fmt.Errorf("400: %w", e) }).
+		MapAs(func(e errtypes.AuthError) error { return fmt.Errorf("401: %w", e) })
+	_, policyErr := apiPolicy.Run1(func() int {
+		gotrycatch.Throw(errtypes.NewValidationError("id", "required", 2001))
+		return 0
+	})
+	fmt.Printf("✓ Policy 映射: %v\n", policyErr)
+
+	// 5. Scope：局部调试与清理，不污染全局
+	var cleaned bool
+	scope := gotrycatch.NewScope(
+		gotrycatch.WithDebug(false),
+		gotrycatch.WithCleanup(func() { cleaned = true }),
+	)
+	res, scopeErr := scope.Run1(func() int { return 7 })
+	fmt.Printf("✓ Scope: res=%d err=%v cleanup=%v globalDebug=%v\n", res, scopeErr, cleaned, gotrycatch.IsDebug())
+}
+
 func main() {
-	fmt.Println("GoTryCatch v2.5 - 增强版异常处理库 Demo")
+	fmt.Println("GoTryCatch v3.0 - 增强版异常处理库 Demo")
 	fmt.Println("=========================================")
 
 	demo1_BasicUsage()
@@ -487,11 +540,13 @@ func main() {
 	demo8_TryBlockState()
 	demo9_ErrorChain()
 	demo10_RealWorldExample()
-	demo11_v2RunAPI()
+	demo11_RunAPI()
+	demo12_v3GenericMethods()
 
 	fmt.Println("\n🎉 所有Demo执行完成！")
 	fmt.Println("\n功能摘要:")
-	fmt.Println("  v2 惯用法: Run/Run1, On/OnAs/OnIs/Map/MapAs/MapIs/Any/Cleanup, Must/MustMsg, CatchAs, Err(), Result(), PanicError, HandlerPanic, NearMissError")
+	fmt.Println("  v3 泛型方法: Try(...).Catch/CatchAs/CatchAny/Finally, Then/ThenErr/Recover/RecoverAs, ErrorAs/ValueAs, Policy, Scope")
+	fmt.Println("  Run 惯用法: Run/Run1, On/OnAs/OnIs/Map/MapAs/MapIs/Any/Cleanup, Must/MustMsg, Err(), Result(), PanicError, HandlerPanic, NearMissError")
 	fmt.Println("  1. TryBlock 状态查询: GetError(), HasError(), IsHandled(), String(), GetErrorType(), CanonicalErrorType()")
 	fmt.Println("  2. 调试模式: SetDebug(true), IsDebug()")
 	fmt.Println("  3. 错误信息增强: Stack, File, Line, Function, Timestamp")

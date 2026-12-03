@@ -12,7 +12,7 @@ GoTryCatch 是一个基于 Go 泛型与 panic/recover 的类型安全异常处�
 
 ---
 
-## 快速开始（v2 推荐：`Run` / `Run1`）
+## 快速开始（单语句入口：`Run` / `Run1`）
 
 ```go
 package main
@@ -22,8 +22,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/linkerlin/gotrycatch/v2"
-	"github.com/linkerlin/gotrycatch/v2/errtypes"
+	"github.com/linkerlin/gotrycatch/v3"
+	"github.com/linkerlin/gotrycatch/v3/errtypes"
 )
 
 func main() {
@@ -86,19 +86,36 @@ func main() {
 | `*HandlerPanic` | handler 内发生二次 panic 时在清理后向外传播；含 `Value`、`Original`、`Cleanup`，以及 `Stack() []string` 与 `Unwrap()` |
 | `*NearMissError` | 同类型仅指针深度不同导致未命中且最终未处理时自动包装；`Unwrap()` 仍返回原错误 |
 
-### 经典链式 API（v1 兼容保留）
+### v3 泛型方法链（推荐）
 
-| 函数/方法 | 签名 | 说明 |
-|-----------|------|------|
+| 方法 | 签名 | 说明 |
+|------|------|------|
 | `Try` | `func Try(fn func()) *TryBlock` | 执行函数并捕获 panic；`Try(nil)` 为空操作返回空块 |
-| `Catch[T]` | `func Catch[T any](tb *TryBlock, handler func(T)) *TryBlock` | 精确类型捕获（函数形式） |
-| `CatchAs[E]` | `func CatchAs[E error](tb *TryBlock, handler func(E)) *TryBlock` | `errors.As` 穿透捕获（函数形式） |
-| `CatchAny` | `func (tb *TryBlock) CatchAny(handler func(interface{})) *TryBlock` | 兜底捕获方法（可链式） |
+| `Catch[E]` | `func (tb *TryBlock) Catch[E any](handler func(E)) *TryBlock` | 精确类型捕获；E 从 handler 推导，可链式 |
+| `CatchAs[E]` | `func (tb *TryBlock) CatchAs[E error](handler func(E)) *TryBlock` | `errors.As` 穿透捕获 |
+| `CatchAny` | `func (tb *TryBlock) CatchAny(handler func(interface{})) *TryBlock` | 兜底捕获 |
+| `ErrorAs[E]` | `func (tb *TryBlock) ErrorAs[E error]() (E, bool)` | 一行按 `errors.As` 取出类型化错误 |
+| `ValueAs[T]` | `func (tb *TryBlock) ValueAs[T any]() (T, bool)` | 精确取出非 error panic 值 |
 | `Finally` | `func (tb *TryBlock) Finally(fn func())` | 清理并重抛未处理 panic（若 handler 先 panic 则跳过） |
 | `TryWithResult[T]` | `func TryWithResult[T any](fn func() T) *TryBlockWithResult[T]` | 带返回值执行 |
-| `CatchWithResult[T, E]` | `func CatchWithResult[T, E any](tb *TryBlockWithResult[T], handler func(E)) *TryBlockWithResult[T]` | 带返回值的精确捕获 |
-| `CatchAsWithResult[T, E]` | `func CatchAsWithResult[T, E error](tb *TryBlockWithResult[T], handler func(E)) *TryBlockWithResult[T]` | 带返回值的 `errors.As` 捕获 |
-| `CatchAnyWithResult[T]` | `func CatchAnyWithResult[T any](tb *TryBlockWithResult[T], handler func(interface{})) *TryBlockWithResult[T]` | 带返回值的兜底捕获（函数形式） |
+| `Catch[E]` | `func (tb *TryBlockWithResult[T]) Catch[E any](handler func(E)) *TryBlockWithResult[T]` | 带返回值的精确捕获 |
+| `CatchAs[E]` | `func (tb *TryBlockWithResult[T]) CatchAs[E error](handler func(E)) *TryBlockWithResult[T]` | 带返回值的 `errors.As` 捕获 |
+| `CatchAny` | `func (tb *TryBlockWithResult[T]) CatchAny(handler func(interface{})) *TryBlockWithResult[T]` | 带返回值的兜底捕获 |
+| `Then[U]` | `func (tb *TryBlockWithResult[T]) Then[U any](fn func(T) U) *TryBlockWithResult[U]` | 变换结果；未处理 panic 短路 |
+| `ThenErr[U]` | `func (tb *TryBlockWithResult[T]) ThenErr[U any](fn func(T) (U, error)) *TryBlockWithResult[U]` | 可失败的结果变换 |
+| `Recover[E]` | `func (tb *TryBlockWithResult[T]) Recover[E any](fn func(E) T) *TryBlockWithResult[T]` | 从精确类型 panic 产生替代值 |
+| `RecoverAs[E]` | `func (tb *TryBlockWithResult[T]) RecoverAs[E error](fn func(E) T) *TryBlockWithResult[T]` | 穿透 `%w` 的恢复 |
+
+### v3 Policy / Scope
+
+| 函数/方法 | 说明 |
+|-----------|------|
+| `NewPolicy(clauses...)` | 构建可复用策略 |
+| `p.On/OnAs/OnIs/Map/MapAs/MapIs/Any/Cleanup` | 链式规则 |
+| `p.Run(fn)` / `p.Run1[T](fn)` | 在策略下执行；返回类型按调用推导 |
+| `NewScope(opts...)` | 请求/测试局部作用域 |
+| `WithDebug` / `WithLogger(*slog.Logger)` / `WithCleanup` | 作用域选项 |
+| `s.Try/TryWithResult/Run/Run1/Must` | 作用域版本的核心入口 |
 
 ### 状态查询、桥接、断言与调试
 
@@ -118,7 +135,7 @@ func main() {
 
 ## 内置错误类型（`errtypes` 包）
 
-> 自 v2.0 起包名正名为 `github.com/linkerlin/gotrycatch/v2/errtypes`（旧 `errors/` 兼容别名包已标记 `Deprecated`，不再新增类型）。
+> 自 v2.0 起包名正名为 `github.com/linkerlin/gotrycatch/v3/errtypes`（旧 `errors/` 兼容别名包已标记 `Deprecated`，不再新增类型）。
 
 所有内置类型均嵌入 `BaseError`，自动捕获 `File`、`Line`、`Function`、`Timestamp`、`Stack`（`BaseError` 亦支持用户自定义错误，构造函数调 `errtypes.NewBase()`，`ToMap` 从 `e.BaseMap()` 起步）：
 
@@ -150,19 +167,25 @@ userName, err := gotrycatch.Run1(func() string {
 )
 ```
 
-### 模式 2：经典链式返回值 + `Result()` / `OrElse`
+### 模式 2：链式返回值 + 管道 + `Result()` / `OrElse`
 
 ```go
 tb := gotrycatch.TryWithResult(func() string {
 	return fetchData()
 })
-tb = gotrycatch.CatchWithResult[string, errtypes.NetworkError](tb, func(err errtypes.NetworkError) {
+tb.Catch(func(err errtypes.NetworkError) {
 	logNetworkError(err)
-})
-tb = gotrycatch.CatchAnyWithResult(tb, func(v interface{}) {
+}).CatchAny(func(v interface{}) {
 	logUnknown(v)
 })
 data := tb.OrElse("default_value")
+
+// 变换 + 恢复
+name, err := gotrycatch.TryWithResult(func() []byte { return mustRead(path) }).
+	Then(func(raw []byte) User { return mustParseUser(raw) }).
+	Then(func(u User) string { return u.DisplayName }).
+	RecoverAs(func(e errtypes.ConfigError) string { return "guest" }).
+	Result()
 ```
 
 ### 模式 3：Agent 排错与结构化解析
@@ -190,7 +213,8 @@ if tb.HasError() {
 2. **`OnAs[error]` / `On[error]` 会消费全部 error**：哨兵错误必须用 `OnIs` / `MapIs` 且放在宽匹配子句之前。
 3. **经典链的 `Finally` 规则**：handler 内 panic 会跳过后续 `Finally`；`Finally` 内 panic 会覆盖原错；`Finally` 重抛原始值时栈从重抛点开始（需原栈时先调用 `Err()`）。
 4. **Goroutine 局部性**：`Run` 与 `Try` 均不捕获 `fn` 内新启动子 goroutine 中的 panic。
-5. **链式调用限制**：Go 方法不支持泛型参数，故 `Catch[T]`、`CatchAs[E]`、`CatchWithResult[T, E]`、`CatchAnyWithResult[T]` 均为包级函数；仅 `CatchAny` 与 `Finally` 为方法。
+5. **v3 泛型方法**：`Catch` / `CatchAs` 是方法，E 从 handler 推导；`CatchWithResult` / `CatchAsWithResult` / `CatchAnyWithResult` 已删除。只有无法推导的 nil handler 需显式实参（如 `tb.Catch[error](nil)`）。泛型方法不能用于接口，`Policy` / `Scope` 因此是具象类型。
+6. **`Then` 的短路与恢复**：未处理 panic 会让后续 `Then` 短路；`Catch` / `Recover` 标记已处理后才继续。`Recover` 产生替代值，`Catch` 不产生。
 
 ---
 
@@ -199,22 +223,23 @@ if tb.HasError() {
 ```
 gotrycatch/
 ├── doc.go                   # 包级文档入口
-├── gotrycatch.go            # 经典 Try/Catch/Finally/TryWithResult 与 blockCore
-├── run.go                   # v2 Run/Run1/Clause/PanicError/HandlerPanic/NearMissError
+├── gotrycatch.go            # 泛型方法 Catch/CatchAs/Then/Recover/ErrorAs 与 blockCore
+├── run.go                   # Run/Run1/Clause/PanicError/HandlerPanic/NearMissError
+├── policy.go                # 可复用 Clause 策略
+├── scope.go                 # 请求/测试级调试与清理作用域
 ├── example_test.go          # 标准 Go Example 可编译测试
 ├── fuzz_test.go             # NearMissError 模糊测试
+├── v3_test.go               # 泛型方法/Policy/Scope 测试
 ├── errtypes/
 │   ├── errors.go            # 7 种内置错误类型与 BaseError
 │   └── fuzz_test.go         # ToJSON 模糊测试
-├── errors/
-│   └── errors.go            # v1 兼容纯别名层（冻结）
-└── cmd/demo/main.go         # 11 个完整演示 Demo
+└── cmd/demo/main.go         # 12 个完整演示 Demo
 ```
 
 ---
 
 ## 版本与依赖
 
-- **版本**: `2.5.0`（模块路径 `github.com/linkerlin/gotrycatch/v2`）
-- **Go 版本要求**: `1.21+`（泛型与 `panic(nil)` / `errors.Join` 语义）
+- **版本**: `3.0.0`（模块路径 `github.com/linkerlin/gotrycatch/v3`）
+- **Go 版本要求**: `1.27+`（泛型方法与 `panic(nil)` / `errors.Join` 语义）
 - **外部依赖**: 仅 Go 标准库
